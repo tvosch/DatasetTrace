@@ -70,7 +70,8 @@ From: ubuntu:24.04
         pybind11 \
         pyarrow \
         numpy \
-        zstandard
+        zstandard \
+        orjson
 
     # ---- Build rust_indexing ------------------------------------------------
     # Source: third_party/suffix_array (Rust crate)
@@ -80,10 +81,21 @@ From: ubuntu:24.04
     cp target/release/rust_indexing \
        /infini-gram-mini/src/indexing/rust_indexing
 
-    # ---- Recompile libsdsl.a (parallel_sdsl) with -fPIC ---------------------
-    # parallel_sdsl is used by cpp_indexing (parallel SA construction).
-    # The pre-built archive lacks -fPIC; rebuild from the bundled .cpp sources.
+    # ---- Recompile libsdsl (parallel_sdsl) with -fPIC, twice ----------------
+    # parallel_sdsl is used by cpp_indexing (FM-index construction).
+    # Its parallel loops are selected in include/sdsl/parallel.hpp by a macro:
+    # without -DOPENMP (or the obsolete Cilk Plus) every parallel_for is a
+    # plain for loop, so the wavelet tree was built on ONE core (audit I1).
+    #   libsdsl_omp.a : -DOPENMP -fopenmp  -> used by cpp/cpp_indexing
+    #   libsdsl.a     : sequential         -> used by cpp/cpp_indexing_seq
+    #                                         (reference build for A/B checks)
     cd /infini-gram-mini/third_party/parallel_sdsl/lib
+    g++ -std=c++17 -O2 -fPIC -fpermissive -DOPENMP -fopenmp \
+        -I/infini-gram-mini/third_party/parallel_sdsl/include \
+        -c *.cpp
+    rm -f libsdsl_omp.a
+    ar rcs libsdsl_omp.a *.o
+    rm -f *.o
     g++ -std=c++17 -O2 -fPIC -fpermissive \
         -I/infini-gram-mini/third_party/parallel_sdsl/include \
         -c *.cpp
@@ -102,14 +114,28 @@ From: ubuntu:24.04
     ar rcs libsdsl.a *.o
     rm -f *.o
 
-    # ---- Build cpp_indexing -------------------------------------------------
-    # Source: src/indexing/cpp/indexing.cpp
-    # Links against: parallel_sdsl libsdsl.a + libdivsufsort*.a (statically)
-    # Output: src/indexing/cpp/cpp_indexing  (used by indexing.py step 3)
+    # ---- Build sa_repair (indexing.py step 2.4, audit I7) --------------------
+    # Re-sorts suffixes that rust_indexing left unordered (they share more than
+    # 1,000 bytes). No sdsl dependency; threads = OMP_NUM_THREADS.
     cd /infini-gram-mini/src/indexing
-    g++ -std=c++17 -O3 \
+    g++ -std=c++17 -O3 -fopenmp cpp/sa_repair.cpp -o cpp/sa_repair
+
+    # ---- Build cpp_indexing (OpenMP) and cpp_indexing_seq (reference) -------
+    # Source: src/indexing/cpp/indexing.cpp
+    # Output: src/indexing/cpp/cpp_indexing      (default for indexing.py step 3;
+    #                                             threads = OMP_NUM_THREADS)
+    #         src/indexing/cpp/cpp_indexing_seq  (select with
+    #                                             INFINIGRAM_CPP_INDEXING=...)
+    cd /infini-gram-mini/src/indexing
+    g++ -std=c++17 -O3 -DOPENMP -fopenmp -fpermissive \
         cpp/indexing.cpp \
         -o cpp/cpp_indexing \
+        -I/infini-gram-mini/third_party/parallel_sdsl/include \
+        -L/infini-gram-mini/third_party/parallel_sdsl/lib \
+        -l:libsdsl_omp.a -ldivsufsort -ldivsufsort64
+    g++ -std=c++17 -O3 \
+        cpp/indexing.cpp \
+        -o cpp/cpp_indexing_seq \
         -I/infini-gram-mini/third_party/parallel_sdsl/include \
         -L/infini-gram-mini/third_party/parallel_sdsl/lib \
         -lsdsl -ldivsufsort -ldivsufsort64
@@ -155,7 +181,9 @@ From: ubuntu:24.04
 # ---------------------------------------------------------------------------
 # Default command: run the indexing pipeline
 # Pass all arguments through, e.g.:
-#   apptainer run infini_gram_mini.sif --data_dir ... --save_dir ... --mem ... --cpus ... --num-shards ...
+#   apptainer run infini_gram_mini.sif --data_dir ... --save_dir ... --mem ... --cpus ... --num_shards ...
+# Job scripts use `apptainer exec <sif> python3 -m indexing.indexing ...`,
+# which bypasses this runscript, so both styles work.
 # ---------------------------------------------------------------------------
 %runscript
     exec python3 -m indexing.indexing "$@"

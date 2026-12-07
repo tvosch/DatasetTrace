@@ -1,12 +1,22 @@
-"""Build FM-index shards from raw text files (parquet, jsonl, json.gz, zst/zstd)."""
+"""Build FM-index shards from raw text files (parquet, jsonl, json.gz, zst/zstd).
+
+Cluster workflow (see scripts/submit_index.sh):
+
+1. ``--dry_run``    prints the shard count from file sizes only (instant).
+2. ``--plan_only``  counts lines once and writes the shard plan (``shards.json``).
+3. ``--shard_id N`` (one Slurm array task per shard) reads the plan and builds
+   shard N; it never re-counts lines.
+
+Dry run and plan use the same packing code, so the dry-run count is exact.
+"""
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import gc
 import glob as _glob
 import gzip
-import itertools
 import json
 import logging
 import math
@@ -14,18 +24,29 @@ import multiprocessing as mp
 import os
 import resource
 import shutil
+import socket
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
-from typing import BinaryIO, Iterator
+from typing import BinaryIO
 
 import numpy as np
+
+try:
+    import orjson
+
+    _loads = orjson.loads
+except ImportError:  # pragma: no cover - orjson is optional
+    _loads = json.loads
 
 _SA_MIN_CHUNK: int = 1_000
 _SDSL_HEADER: int = 8
 _FEW_FILES_LIMIT: int = 50
-_DEFAULT_DOC_SEP: bytes = b"\xff"
+_READ_CHUNK: int = 1 << 24  # 16 MiB of decompressed data per read
+_PLAN_VERSION: int = 1
+_PIECES_PER_TARGET: int = 2  # split big files into pieces of <= target / 2
 _SUPPORTED_EXTENSIONS: tuple[str, ...] = (
     ".parquet",
     ".jsonl",
@@ -34,6 +55,14 @@ _SUPPORTED_EXTENSIONS: tuple[str, ...] = (
     ".zstd",
 )
 _INDEXING_DIR: Path = Path(__file__).resolve().parent
+# Files a query engine needs from each shard directory.
+SHARD_OUTPUT_FILES: tuple[str, ...] = (
+    "data.fm9",
+    "data_offset",
+    "meta.fm9",
+    "meta_offset",
+    "manifest.json",
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -43,96 +72,134 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 
-def _load_file(path: str) -> list[str]:
-    """Load a source file and return its records as JSON-encoded strings."""
+# ---------------------------------------------------------------------------
+# Record parsing
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class RecordSpec:
+    """How one JSON record becomes a (text, metadata) pair."""
+
+    doc_sep: bytes
+    text_key: str
+    meta_keys: tuple[str, ...] | None = None  # None = keep every non-text field
+    drop_meta_keys: tuple[str, ...] = ()
+
+    def filter_meta(self, record: dict) -> dict:
+        if self.meta_keys is not None:
+            return {k: record[k] for k in self.meta_keys if k in record}
+        if self.drop_meta_keys:
+            return {k: v for k, v in record.items() if k not in self.drop_meta_keys}
+        return record
+
+
+def _parse_record(
+    line: bytes | str, spec: RecordSpec, rel_path: str, linenum: int
+) -> tuple[bytes, bytes]:
+    """Parse one JSON record into a (data, meta) binary pair."""
+    record = _loads(line)
+    text = record.pop(spec.text_key)
+    data = spec.doc_sep + text.encode("utf-8")
+    meta = (
+        json.dumps(
+            {"path": rel_path, "linenum": linenum, "metadata": spec.filter_meta(record)}
+        )
+        + "\n"
+    ).encode("utf-8")
+    return data, meta
+
+
+def _is_blank(line: bytes | str) -> bool:
+    return not line or line.isspace()
+
+
+# ---------------------------------------------------------------------------
+# Reading source files
+# ---------------------------------------------------------------------------
+
+
+def _open_binary(path: str) -> BinaryIO:
+    """Open a line-oriented source file as a decompressed binary stream."""
     if path.endswith(".gz"):
-        with gzip.open(path, "rt", encoding="utf-8") as fh:
-            return fh.readlines()
+        return gzip.open(path, "rb")
     if path.endswith((".zst", ".zstd")):
-        import io, zstandard as zstd
+        import zstandard as zstd
 
-        def _gen():
-            with open(path, "rb") as fh:
-                reader = zstd.ZstdDecompressor().stream_reader(fh)
-                yield from io.TextIOWrapper(reader, encoding="utf-8")
-
-        return _gen()
+        return zstd.ZstdDecompressor().stream_reader(
+            open(path, "rb"), read_across_frames=True, closefd=True
+        )
     if path.endswith(".jsonl"):
-        with open(path, encoding="utf-8") as fh:
-            return fh.readlines()
-    if path.endswith(".parquet"):
-        import pyarrow.parquet as pq
-
-        return [json.dumps(row) + "\n" for row in pq.read_table(path).to_pylist()]
+        return open(path, "rb")
     raise ValueError(f"Unsupported file format: {path!r}")
 
 
 def _count_lines(path: str) -> int:
-    """Count the number of records in a source file without fully loading it."""
-    if path.endswith(".gz"):
-        with gzip.open(path, "rt", encoding="utf-8") as fh:
-            return sum(1 for _ in fh)
-    if path.endswith((".zst", ".zstd")):
-        import io, zstandard as zstd
-
-        with open(path, "rb") as fh:
-            reader = zstd.ZstdDecompressor().stream_reader(fh)
-            return sum(1 for _ in io.TextIOWrapper(reader, encoding="utf-8"))
-    if path.endswith(".jsonl"):
-        count = 0
-        with open(path, "rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                count += chunk.count(b"\n")
-        return count
+    """Count records in a source file (binary newline counting, no decoding)."""
     if path.endswith(".parquet"):
         import pyarrow.parquet as pq
 
         return pq.read_metadata(path).num_rows
-    raise ValueError(f"Unsupported file format: {path!r}")
+    count, last = 0, b"\n"
+    with _open_binary(path) as fh:
+        while chunk := fh.read(_READ_CHUNK):
+            count += chunk.count(b"\n")
+            last = chunk[-1:]
+    if last != b"\n":  # final record without a trailing newline
+        count += 1
+    return count
 
 
-def _load_file_slice(path: str, start_line: int, end_line: int) -> Iterator[str]:
-    """Yield lines [start_line, end_line) from a source file.
+def _iter_lines(path: str, start_line: int, end_line: int) -> Iterator[bytes | str]:
+    """Yield records [start_line, end_line) of a source file; end_line=-1 means EOF.
 
-    end_line=-1 means read to the end of the file.
-    For uncompressed .jsonl this is fully streaming (no full load into memory).
+    Line-oriented files are read in binary chunks. Lines before start_line are
+    skipped by counting newlines in each chunk, without splitting or decoding
+    them, so late slices of a big file no longer pay to parse the early part.
     """
-    stop = end_line if end_line != -1 else None
-    if path.endswith(".gz"):
-        with gzip.open(path, "rt", encoding="utf-8") as fh:
-            yield from itertools.islice(fh, start_line, stop)
-    elif path.endswith((".zst", ".zstd")):
-        import io, zstandard as zstd
-
-        with open(path, "rb") as fh:
-            reader = zstd.ZstdDecompressor().stream_reader(fh)
-            yield from itertools.islice(
-                io.TextIOWrapper(reader, encoding="utf-8"), start_line, stop
-            )
-    elif path.endswith(".jsonl"):
-        with open(path, encoding="utf-8") as fh:
-            yield from itertools.islice(fh, start_line, stop)
-    elif path.endswith(".parquet"):
+    if path.endswith(".parquet"):
         import pyarrow.parquet as pq
 
         rows = pq.read_table(path).to_pylist()
-        end = stop if stop is not None else len(rows)
-        yield from (json.dumps(row) + "\n" for row in rows[start_line:end])
-    else:
-        raise ValueError(f"Unsupported file format: {path!r}")
+        stop = end_line if end_line != -1 else len(rows)
+        yield from (json.dumps(row) for row in rows[start_line:stop])
+        return
+
+    remaining = None if end_line == -1 else end_line - start_line
+    if remaining is not None and remaining <= 0:
+        return
+    to_skip = start_line
+    pending = b""
+    with _open_binary(path) as fh:
+        while chunk := fh.read(_READ_CHUNK):
+            if to_skip:
+                n = chunk.count(b"\n")
+                if n < to_skip:
+                    to_skip -= n
+                    continue
+                pos = -1
+                for _ in range(to_skip):
+                    pos = chunk.index(b"\n", pos + 1)
+                chunk = chunk[pos + 1 :]
+                to_skip = 0
+            pending += chunk
+            lines = pending.split(b"\n")
+            pending = lines.pop()
+            for line in lines:
+                if remaining is not None:
+                    if remaining <= 0:
+                        return
+                    remaining -= 1
+                yield line
+            if remaining is not None and remaining <= 0:
+                return
+    if pending and not to_skip and (remaining is None or remaining > 0):
+        yield pending
 
 
-def _parse_record(
-    line: str, doc_sep: bytes, text_key: str, rel_path: str, linenum: int
-) -> tuple[bytes, bytes]:
-    """Parse one JSON record into a (data, meta) binary pair."""
-    record = json.loads(line.strip("\n"))
-    text = record.pop(text_key)
-    data = doc_sep + text.encode("utf-8")
-    meta = (
-        json.dumps({"path": rel_path, "linenum": linenum, "metadata": record}) + "\n"
-    ).encode("utf-8")
-    return data, meta
+# ---------------------------------------------------------------------------
+# Step 1: prepare
+# ---------------------------------------------------------------------------
 
 
 def _sdsl_finalize(fout: BinaryIO) -> None:
@@ -150,8 +217,7 @@ def _prepare_few(
     files: list[tuple[str, int, int]],
     common_dir: str,
     save_dir: str,
-    doc_sep: bytes,
-    text_key: str,
+    spec: RecordSpec,
     batch_size: int,
     cpus: int,
 ) -> None:
@@ -170,34 +236,31 @@ def _prepare_few(
         mt_fout.write(b"\x00" * _SDSL_HEADER)
         od = om = 0
 
+        def flush(batch: list) -> None:
+            nonlocal od, om
+            for data, meta in pool.starmap(_parse_record, batch):
+                ds_fout.write(data)
+                od_fout.write(od.to_bytes(8, "little"))
+                od += len(data)
+                mt_fout.write(meta)
+                om_fout.write(om.to_bytes(8, "little"))
+                om += len(meta)
+
         for path, start_line, end_line in files:
             rel = os.path.relpath(path, common_dir)
-            batch, line_idx = [], start_line
-            for line in _load_file_slice(path, start_line, end_line):
-                batch.append((line, doc_sep, text_key, rel, line_idx))
-                line_idx += 1
+            batch: list = []
+            for linenum, line in enumerate(
+                _iter_lines(path, start_line, end_line), start_line
+            ):
+                if _is_blank(line):
+                    continue
+                batch.append((line, spec, rel, linenum))
                 if len(batch) >= batch_size:
-                    parsed = pool.starmap(_parse_record, batch)
-                    for data, meta in parsed:
-                        ds_fout.write(data)
-                        od_fout.write(od.to_bytes(8, "little"))
-                        od += len(data)
-                        mt_fout.write(meta)
-                        om_fout.write(om.to_bytes(8, "little"))
-                        om += len(meta)
-                    del parsed, batch
+                    flush(batch)
                     batch = []
                     gc.collect()
             if batch:
-                parsed = pool.starmap(_parse_record, batch)
-                for data, meta in parsed:
-                    ds_fout.write(data)
-                    od_fout.write(od.to_bytes(8, "little"))
-                    od += len(data)
-                    mt_fout.write(meta)
-                    om_fout.write(om.to_bytes(8, "little"))
-                    om += len(meta)
-                del parsed
+                flush(batch)
             gc.collect()
 
         _sdsl_finalize(ds_fout)
@@ -212,8 +275,7 @@ def _map_worker(
     start_line: int,
     end_line: int,
     tmp_dir: str,
-    doc_sep: bytes,
-    text_key: str,
+    spec: RecordSpec,
     rel_path: str,
 ) -> None:
     """Parse one source file slice into temporary binary shard files."""
@@ -226,9 +288,11 @@ def _map_worker(
     ):
         od = om = 0
         for linenum, line in enumerate(
-            _load_file_slice(path, start_line, end_line), start_line
+            _iter_lines(path, start_line, end_line), start_line
         ):
-            data, meta = _parse_record(line, doc_sep, text_key, rel_path, linenum)
+            if _is_blank(line):
+                continue
+            data, meta = _parse_record(line, spec, rel_path, linenum)
             ds_fout.write(data)
             od_fout.write(od.to_bytes(8, "little"))
             od += len(data)
@@ -237,37 +301,12 @@ def _map_worker(
             om += len(meta)
 
 
-def _reduce_worker(
-    filenum: int,
-    data_off: int,
-    meta_off: int,
-    offset_off: int,
-    tmp_dir: str,
-    save_dir: str,
-) -> None:
-    """Splice one temporary shard into the pre-allocated output files."""
-    tmp = Path(tmp_dir)
-    for mode, text_off in (("data", data_off), ("meta", meta_off)):
-        with (
-            open(Path(save_dir) / f"text_{mode}.sdsl", "rb+") as tf,
-            open(Path(save_dir) / f"{mode}_offset", "rb+") as of_,
-        ):
-            tf.seek(_SDSL_HEADER + text_off)
-            of_.seek(offset_off)
-            tf.write((tmp / f"text_{mode}.{filenum:04d}").read_bytes())
-            raw = (tmp / f"{mode}_offset.{filenum:04d}").read_bytes()
-            offsets = np.frombuffer(raw, dtype=np.uint8).view(np.uint64).copy()
-            offsets += text_off
-            of_.write(offsets.view(np.uint8).tobytes())
-
-
 def _prepare_many(
     files: list[tuple[str, int, int]],
     common_dir: str,
     save_dir: str,
     temp_dir: str,
-    doc_sep: bytes,
-    text_key: str,
+    spec: RecordSpec,
     cpus: int,
 ) -> None:
     """Parallel map-reduce prepare path for large numbers of source files."""
@@ -288,58 +327,48 @@ def _prepare_many(
                     start,
                     end,
                     str(tmp),
-                    doc_sep,
-                    text_key,
+                    spec,
                     os.path.relpath(path, common_dir),
                 )
                 for i, (path, start, end) in enumerate(files)
             ],
         )
 
-        data_sizes = [
-            os.path.getsize(tmp / f"text_data.{i:04d}") for i in range(len(files))
-        ]
-        meta_sizes = [
-            os.path.getsize(tmp / f"text_meta.{i:04d}") for i in range(len(files))
-        ]
-        off_sizes = [
-            os.path.getsize(tmp / f"data_offset.{i:04d}") for i in range(len(files))
-        ]
-        total_data, total_meta, total_off = (
-            sum(data_sizes),
-            sum(meta_sizes),
-            sum(off_sizes),
-        )
+    data_sizes = [
+        os.path.getsize(tmp / f"text_data.{i:04d}") for i in range(len(files))
+    ]
+    meta_sizes = [
+        os.path.getsize(tmp / f"text_meta.{i:04d}") for i in range(len(files))
+    ]
 
-        # Sequential reduce: concatenate temp files in order — avoids concurrent random
-        # writes to a single huge pre-allocated file (which causes filesystem contention).
-        for mode, total, sizes in (
-            ("data", total_data, data_sizes),
-            ("meta", total_meta, meta_sizes),
-        ):
-            pad = 7 - total % 8
-            with open(save / f"text_{mode}.sdsl", "wb") as fout:
-                fout.write(int((total + 1) * 8).to_bytes(8, "little"))
-                for i in range(len(files)):
-                    fout.write((tmp / f"text_{mode}.{i:04d}").read_bytes())
-                fout.write(b"\x00" * (1 + pad))
+    # Sequential reduce: concatenate temp files in order — avoids concurrent random
+    # writes to a single huge pre-allocated file (which causes filesystem contention).
+    for mode, sizes in (("data", data_sizes), ("meta", meta_sizes)):
+        total = sum(sizes)
+        pad = 7 - total % 8
+        with open(save / f"text_{mode}.sdsl", "wb") as fout:
+            fout.write(int((total + 1) * 8).to_bytes(8, "little"))
+            fout.writelines(
+                (tmp / f"text_{mode}.{i:04d}").read_bytes() for i in range(len(files))
+            )
+            fout.write(b"\x00" * (1 + pad))
 
-        running_data = running_meta = 0
-        with (
-            open(save / "data_offset", "wb") as od_fout,
-            open(save / "meta_offset", "wb") as om_fout,
-        ):
-            for i in range(len(files)):
-                for fout, mode, running in (
-                    (od_fout, "data", running_data),
-                    (om_fout, "meta", running_meta),
-                ):
-                    raw = (tmp / f"{mode}_offset.{i:04d}").read_bytes()
-                    offsets = np.frombuffer(raw, dtype=np.uint8).view(np.uint64).copy()
-                    offsets += running
-                    fout.write(offsets.view(np.uint8).tobytes())
-                running_data += data_sizes[i]
-                running_meta += meta_sizes[i]
+    running_data = running_meta = 0
+    with (
+        open(save / "data_offset", "wb") as od_fout,
+        open(save / "meta_offset", "wb") as om_fout,
+    ):
+        for i in range(len(files)):
+            for fout, mode, running in (
+                (od_fout, "data", running_data),
+                (om_fout, "meta", running_meta),
+            ):
+                raw = (tmp / f"{mode}_offset.{i:04d}").read_bytes()
+                offsets = np.frombuffer(raw, dtype=np.uint8).view(np.uint64).copy()
+                offsets += running
+                fout.write(offsets.view(np.uint8).tobytes())
+            running_data += data_sizes[i]
+            running_meta += meta_sizes[i]
 
     shutil.rmtree(tmp)
     log.info("  many-files prepare done in %.1f s", time.time() - t0)
@@ -350,8 +379,7 @@ def prepare(
     common_dir: str,
     save_dir: str,
     temp_dir: str,
-    doc_sep: bytes,
-    text_key: str,
+    spec: RecordSpec,
     batch_size: int,
     cpus: int,
 ) -> None:
@@ -366,37 +394,132 @@ def prepare(
         return
 
     strategy = "few-files" if len(files) <= _FEW_FILES_LIMIT else "many-files"
-    log.info("Step 1 (prepare): %d file(s), strategy=%s", len(files), strategy)
+    log.info("Step 1 (prepare): %d slice(s), strategy=%s", len(files), strategy)
 
     if strategy == "few-files":
-        _prepare_few(files, common_dir, save_dir, doc_sep, text_key, batch_size, cpus)
+        _prepare_few(files, common_dir, save_dir, spec, batch_size, cpus)
     else:
-        _prepare_many(files, common_dir, save_dir, temp_dir, doc_sep, text_key, cpus)
+        _prepare_many(files, common_dir, save_dir, temp_dir, spec, cpus)
 
     log.info("Step 1 (prepare): done.")
 
 
-def _run(cmd: list[str], step: str) -> None:
-    """Run a subprocess and raise RuntimeError with stderr on non-zero exit."""
-    result = subprocess.run(cmd, capture_output=True, text=True)
+# ---------------------------------------------------------------------------
+# Step 2: suffix array + BWT (Rust)
+# ---------------------------------------------------------------------------
+
+
+def _run(cmd: list[str], step: str) -> str:
+    """Run a subprocess, raise RuntimeError with stderr on failure, return stdout."""
+    result = subprocess.run(cmd, check=False, capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError(
             f"{step} failed (exit {result.returncode}):\n{result.stderr.strip()}"
         )
+    return result.stdout
+
+
+def sa_repair_binary() -> str | None:
+    """Path of the suffix-array repair tool (step 2.4), or None if disabled.
+
+    Override with $INFINIGRAM_SA_REPAIR=/path; set it to "off" to skip the
+    repair (only for reproducing old, unrepaired builds in tests).
+    """
+    value = os.environ.get("INFINIGRAM_SA_REPAIR")
+    if value == "off":
+        return None
+    return value or str(_INDEXING_DIR / "cpp" / "sa_repair")
+
+
+def repair_sa(save_dir: str, cpus: int, mode: str) -> dict | None:
+    """Step 2.4: sort suffixes that share >= _SA_MIN_CHUNK bytes (audit I7).
+
+    `rust_indexing` orders suffixes by their first _SA_MIN_CHUNK bytes only,
+    so rows that agree further are in arbitrary order and the FM-index returns
+    wrong text there. `sa_repair` re-sorts each such run of rows by full
+    comparison and rewrites its SA entries and BWT bytes in place. Running it
+    on an already-correct suffix array changes nothing. Returns its stats.
+    """
+    binary = sa_repair_binary()
+    if binary is None:
+        log.warning("  2.4 sa_repair: SKIPPED ($INFINIGRAM_SA_REPAIR=off); "
+                    "locate/extract in repeated text will be wrong.")
+        return None
+    if not os.path.exists(binary):
+        raise RuntimeError(
+            f"sa_repair binary not found: {binary}. Rebuild the container or set "
+            "$INFINIGRAM_SA_REPAIR (see README)."
+        )
+    save = Path(save_dir)
+    # All cores this process may use, not just --cpus: the repair is
+    # CPU-bound and has no memory cost per thread (8 min with 192 threads
+    # vs 15 min with 64 on a 38 GB shard, profiling job 30159798).
+    threads = max(cpus, len(os.sched_getaffinity(0)))
+    log.info("  2.4 sa_repair (%d threads) ...", threads)
+    t = time.time()
+    env = {**os.environ, "OMP_NUM_THREADS": str(threads)}
+    result = subprocess.run(
+        [
+            binary,
+            str(save / f"text_{mode}.sdsl"),
+            str(save / f"sa_{mode}.sdsl"),
+            str(save / f"bwt_{mode}.sdsl"),
+            str(_SA_MIN_CHUNK),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"sa_repair failed (exit {result.returncode}):\n{result.stderr.strip()}"
+        )
+    stats = json.loads(result.stdout.strip().splitlines()[-1])
+    log.info(
+        "  2.4 sa_repair: done in %.1f s: %d group(s) of rows sharing >= %d bytes "
+        "(%d rows, largest %d); %d group(s) reordered, %d row(s) moved.",
+        time.time() - t,
+        stats["groups"],
+        _SA_MIN_CHUNK,
+        stats["rows_in_groups"],
+        stats["max_group_rows"],
+        stats["groups_reordered"],
+        stats["rows_moved"],
+    )
+    return stats
 
 
 def build_sa_bwt(
     save_dir: str, temp_dir: str, mem_gib: int, cpus: int, mode: str
+) -> dict | None:
+    """Build the suffix array and BWT for corpus mode ('data' or 'meta').
+
+    Steps 2.1-2.3 (rust_indexing) are skipped if the outputs already exist;
+    step 2.4 (repair) always runs, as it is idempotent. Returns repair stats.
+    """
+    save = Path(save_dir)
+    if (save / f"sa_{mode}.sdsl").exists() and (save / f"bwt_{mode}.sdsl").exists():
+        log.info(
+            "Step 2 (build_sa_bwt / %s): 2.1-2.3 skipped -- outputs already exist.",
+            mode,
+        )
+    else:
+        _sa_bwt_rust(save_dir, temp_dir, mem_gib, cpus, mode)
+    t0 = time.time()
+    stats = repair_sa(save_dir, cpus, mode)
+    log.info("Step 2 (build_sa_bwt / %s): repair done in %.1f s", mode, time.time() - t0)
+    return stats
+
+
+def _sa_bwt_rust(
+    save_dir: str, temp_dir: str, mem_gib: int, cpus: int, mode: str
 ) -> None:
-    """Build the suffix array and BWT for corpus mode ('data' or 'meta')."""
+    """Steps 2.1-2.3: suffix array + BWT with rust_indexing (make-part, merge, concat)."""
     save = Path(save_dir)
     ds_path = save / f"text_{mode}.sdsl"
     sa_path = save / f"sa_{mode}.sdsl"
     bwt_path = save / f"bwt_{mode}.sdsl"
-
-    if sa_path.exists() and bwt_path.exists():
-        log.info("Step 2 (build_sa_bwt / %s): skipped -- outputs already exist.", mode)
-        return
 
     rust = str(_INDEXING_DIR / "rust_indexing")
     t0 = time.time()
@@ -411,7 +534,7 @@ def build_sa_bwt(
     num_batches = 1
     while num_batches * (mem_bytes // 12) < ds_size:
         num_batches *= 2
-    total_jobs = min(num_batches * cpus, ds_size // _SA_MIN_CHUNK)
+    total_jobs = max(1, min(num_batches * cpus, ds_size // _SA_MIN_CHUNK))
     chunk = ds_size // total_jobs
     log.info(
         "  corpus=%d B, ratio=%d, %d batch(es) x %d job(s)",
@@ -469,7 +592,7 @@ def build_sa_bwt(
 
     log.info("  2.2 merge ...")
     t_step = time.time()
-    _run(
+    merge_out = _run(
         [
             rust,
             "merge",
@@ -490,6 +613,18 @@ def build_sa_bwt(
         ],
         "rust_indexing merge",
     )
+    # Suffixes sharing more than `hacksize` bytes are ordered arbitrarily
+    # (audit I7); step 2.4 fixes that. rust_indexing prints its message once
+    # per merge thread, so this counts threads, not misordered suffixes.
+    long_matches = merge_out.count("There is a match longer than")
+    if long_matches:
+        log.info(
+            "  2.2 merge: %d of %d thread(s) saw suffixes sharing more than %d "
+            "bytes; step 2.4 re-sorts them.",
+            long_matches,
+            cpus,
+            _SA_MIN_CHUNK,
+        )
     shutil.rmtree(parts_dir)
     log.info("  2.2 merge: done in %.1f s", time.time() - t_step)
 
@@ -520,28 +655,55 @@ def build_sa_bwt(
     shutil.rmtree(bwt_dir)
     log.info("  2.3 concat: done in %.1f s", time.time() - t_step)
 
-    log.info("Step 2 (build_sa_bwt / %s): done in %.1f s", mode, time.time() - t0)
+    log.info("Step 2 (build_sa_bwt / %s): 2.1-2.3 done in %.1f s", mode, time.time() - t0)
 
 
-def build_fm_index(save_dir: str) -> None:
+# ---------------------------------------------------------------------------
+# Step 3: FM-index (C++ / SDSL)
+# ---------------------------------------------------------------------------
+
+
+def cpp_indexing_binary() -> str:
+    """Path of the FM-index builder; override with $INFINIGRAM_CPP_INDEXING.
+
+    The container ships cpp/cpp_indexing (OpenMP) and cpp/cpp_indexing_seq
+    (sequential reference build, for A/B checks).
+    """
+    return os.environ.get("INFINIGRAM_CPP_INDEXING") or str(
+        _INDEXING_DIR / "cpp" / "cpp_indexing"
+    )
+
+
+def fm_sampling() -> dict[str, int]:
+    """SA / ISA sampling densities the FM-index builder was compiled with."""
+    out = _run([cpp_indexing_binary(), "--sampling"], "cpp_indexing --sampling")
+    return json.loads(out.strip().splitlines()[-1])
+
+
+def build_fm_index(save_dir: str, cpus: int) -> None:
     """Compress the suffix array and BWT into FM-index files via the C++ binary."""
     save = Path(save_dir)
     if (save / "data.fm9").exists() and (save / "meta.fm9").exists():
         log.info("Step 3 (build_fm_index): skipped -- outputs already exist.")
         return
 
-    log.info("Step 3 (build_fm_index): starting ...")
+    binary = cpp_indexing_binary()
+    log.info("Step 3 (build_fm_index): starting %s with %d thread(s) ...", binary, cpus)
     t0 = time.time()
+    env = {**os.environ, "OMP_NUM_THREADS": str(cpus)}
     result = subprocess.run(
-        [str(_INDEXING_DIR / "cpp" / "cpp_indexing"), save_dir],
-        capture_output=True,
-        text=True,
+        [binary, save_dir], check=False, capture_output=True, text=True, env=env
     )
     if result.stdout:
         log.info(result.stdout.strip())
     if result.returncode != 0:
         raise RuntimeError(f"cpp_indexing failed:\n{result.stderr.strip()}")
     log.info("Step 3 (build_fm_index): done in %.1f s", time.time() - t0)
+
+
+# ---------------------------------------------------------------------------
+# Input discovery and shard planning
+# ---------------------------------------------------------------------------
 
 
 def collect_input_files(data_dirs: list[str]) -> list[tuple[str, int]]:
@@ -570,108 +732,204 @@ def collect_input_files(data_dirs: list[str]) -> list[tuple[str, int]]:
     return results
 
 
-def count_shards(files: list[tuple[str, int]], num_shards: int) -> int:
-    """Return the actual number of shards that split_into_shards will produce.
-
-    Uses only file sizes — no I/O beyond stat.  Useful for setting --array bounds
-    before submitting a SLURM job.
-    """
-    if not files:
-        return 0
-    total = sum(s for _, s in files)
-    target = total / num_shards
-    n_slices = sum(
-        math.ceil(size / target) if size > target else 1 for _, size in files
-    )
-    # Simulate greedy packing: each slice is at most `target` bytes; two consecutive
-    # slices whose combined size >= target form one shard.
-    n_shards = 0
-    current_size = 0
-    for _, size in files:
-        slice_size = size / (math.ceil(size / target) if size > target else 1)
-        for _ in range(math.ceil(size / target) if size > target else 1):
-            current_size += slice_size
-            if current_size >= target and n_shards < num_shards - 1:
-                n_shards += 1
-                current_size = 0
-    if current_size > 0:
-        n_shards += 1
-    return n_shards
-
-
-def split_into_shards(
+def _pack(
     files: list[tuple[str, int]], num_shards: int
-) -> list[list[tuple[str, int, int]]]:
-    """Greedily partition files into num_shards groups of roughly equal total size.
+) -> tuple[float, list[int], list[list[tuple[int, int]]]]:
+    """Group file pieces into shards of roughly equal size, from file sizes only.
 
-    Files larger than the per-shard target are split into line-range slices so
-    that no single shard exceeds the target.  Each entry in the returned lists is
-    a (path, start_line, end_line) tuple, where end_line=-1 means "to end of file".
+    A file larger than half the per-shard target is cut into pieces of at most
+    target / 2 (equal line counts). Pieces are packed greedily in file order and
+    a shard closes once it reaches the target, so shards land between 1.0x and
+    1.5x the target. (Pieces as large as the target made shards of up to 2x.)
+    Returns (target_bytes, pieces_per_file, shards as [(file_ix, piece_ix)]).
     """
-    if not files:
-        return []
     total = sum(s for _, s in files)
     target = total / num_shards
-
-    # Expand files that exceed the target into multiple line-range slices.
-    slices: list[tuple[str, int, int, int]] = []  # (path, start, end, approx_size)
-    for path, size in files:
-        if size <= target:
-            slices.append((path, 0, -1, size))
-        else:
-            n_pieces = math.ceil(size / target)
-            log.info(
-                "  Splitting %s into %d pieces (%.1f GiB each)",
-                os.path.basename(path),
-                n_pieces,
-                size / n_pieces / 1024**3,
-            )
-            line_count = _count_lines(path)
-            lines_per = math.ceil(line_count / n_pieces)
-            for i in range(n_pieces):
-                start = i * lines_per
-                end = min((i + 1) * lines_per, line_count)
-                slices.append(
-                    (path, start, end, int(size * (end - start) / line_count))
-                )
-
-    shards: list[list[tuple[str, int, int]]] = []
-    current: list[tuple[str, int, int]] = []
-    current_size = 0
-    for path, start, end, size in slices:
-        current.append((path, start, end))
-        current_size += size
-        if current_size >= target and len(shards) < num_shards - 1:
-            shards.append(current)
-            current, current_size = [], 0
+    max_piece = target / _PIECES_PER_TARGET
+    pieces = [
+        math.ceil(size / max_piece) if size > max_piece else 1 for _, size in files
+    ]
+    shards: list[list[tuple[int, int]]] = []
+    current: list[tuple[int, int]] = []
+    current_size = 0.0
+    for fi, ((_, size), n) in enumerate(zip(files, pieces)):
+        for pi in range(n):
+            current.append((fi, pi))
+            current_size += size / n
+            if current_size >= target and len(shards) < num_shards - 1:
+                shards.append(current)
+                current, current_size = [], 0.0
     if current:
         shards.append(current)
-    return shards
+    return target, pieces, shards
+
+
+def count_shards(files: list[tuple[str, int]], num_shards: int) -> int:
+    """Number of shards the plan will contain. Uses file sizes only (no I/O)."""
+    return len(_pack(files, num_shards)[2]) if files else 0
+
+
+def make_plan(
+    files: list[tuple[str, int]], num_shards: int, common_dir: str, workers: int
+) -> dict:
+    """Build the shard plan, counting lines (in parallel) only for files that are split."""
+    target, pieces, packed = _pack(files, num_shards)
+    to_count = [files[i][0] for i, n in enumerate(pieces) if n > 1]
+    line_counts: dict[str, int] = {}
+    if to_count:
+        n_workers = max(1, min(workers, len(to_count)))
+        log.info(
+            "Counting lines in %d file(s) that will be split (%d worker(s)) ...",
+            len(to_count),
+            n_workers,
+        )
+        t0 = time.time()
+        with mp.get_context("fork").Pool(n_workers) as pool:
+            for path, n in zip(to_count, pool.map(_count_lines, to_count, chunksize=1)):
+                line_counts[path] = n
+        log.info("Line counting done in %.1f s.", time.time() - t0)
+
+    shards: list[list[list]] = []
+    for group in packed:
+        slices = []
+        for fi, pi in group:
+            path, _ = files[fi]
+            n = pieces[fi]
+            if n == 1:
+                slices.append([path, 0, -1])
+            else:
+                lines = line_counts[path]
+                per = math.ceil(lines / n)
+                slices.append([path, min(pi * per, lines), min((pi + 1) * per, lines)])
+        shards.append(slices)
+
+    return {
+        "version": _PLAN_VERSION,
+        "num_shards_requested": num_shards,
+        "target_bytes": target,
+        "common_dir": common_dir,
+        "files": [
+            {"path": p, "size": s, "pieces": n, "lines": line_counts.get(p)}
+            for (p, s), n in zip(files, pieces)
+        ],
+        "shards": shards,
+    }
+
+
+def load_or_make_plan(
+    plan_path: Path,
+    files: list[tuple[str, int]],
+    num_shards: int,
+    common_dir: str,
+    workers: int,
+) -> dict:
+    """Load the plan at plan_path if it matches the inputs, else build and save it."""
+    if plan_path.exists():
+        plan = json.loads(plan_path.read_text())
+        expected = [[p, s] for p, s in files]
+        found = [[f["path"], f["size"]] for f in plan.get("files", [])]
+        if (
+            plan.get("version") != _PLAN_VERSION
+            or plan.get("num_shards_requested") != num_shards
+            or found != expected
+        ):
+            raise RuntimeError(
+                f"Shard plan {plan_path} was made for other input files or another "
+                "--num_shards. Delete it (and any partial shards) to re-plan."
+            )
+        log.info("Loaded shard plan %s (%d shard(s)).", plan_path, len(plan["shards"]))
+        return plan
+
+    plan = make_plan(files, num_shards, common_dir, workers)
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = plan_path.with_name(f"{plan_path.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(plan, indent=1))
+    os.replace(tmp, plan_path)  # atomic: concurrent readers never see half a plan
+    log.info("Wrote shard plan %s (%d shard(s)).", plan_path, len(plan["shards"]))
+    return plan
+
+
+# ---------------------------------------------------------------------------
+# Per-shard driver
+# ---------------------------------------------------------------------------
+
+
+def write_manifest(
+    save_dir: str,
+    shard_id: int,
+    shard_files: list,
+    spec: RecordSpec,
+    timings: dict[str, float],
+    cpus: int,
+    sa_repair: dict | None = None,
+) -> None:
+    """Record what went into a shard and how it was built (manifest.json)."""
+    save = Path(save_dir)
+    manifest = {
+        "shard_id": shard_id,
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "host": socket.gethostname(),
+        "slices": shard_files,
+        "doc_count": os.path.getsize(save / "data_offset") // 8,
+        "text_key": spec.text_key,
+        "doc_sep": spec.doc_sep.hex(),
+        "meta_keys": list(spec.meta_keys) if spec.meta_keys is not None else None,
+        "drop_meta_keys": list(spec.drop_meta_keys),
+        "cpp_indexing": cpp_indexing_binary(),
+        "fm_sampling": fm_sampling(),
+        "sa_repair": sa_repair,
+        "threads": cpus,
+        "timings_s": {k: round(v, 1) for k, v in timings.items()},
+        "files": {
+            p.name: p.stat().st_size for p in sorted(save.iterdir()) if p.is_file()
+        },
+    }
+    (save / "manifest.json").write_text(json.dumps(manifest, indent=1))
 
 
 def index_shard(
-    shard_files: list[tuple[str, int, int]],
+    shard_id: int,
+    shard_files: list,
     common_dir: str,
     save_dir: str,
     temp_dir: str,
+    spec: RecordSpec,
     args: argparse.Namespace,
 ) -> None:
     """Run the full three-step indexing pipeline for a single shard."""
     Path(save_dir).mkdir(parents=True, exist_ok=True)
     Path(temp_dir).mkdir(parents=True, exist_ok=True)
+    timings: dict[str, float] = {}
+
+    t = time.time()
     prepare(
-        shard_files,
+        [tuple(s) for s in shard_files],
         common_dir,
         save_dir,
         temp_dir,
-        args.doc_sep,
-        args.text_key,
+        spec,
         args.batch_size,
         args.cpus,
     )
-    build_sa_bwt(save_dir, temp_dir, args.mem, args.cpus, mode="data")
-    build_sa_bwt(save_dir, temp_dir, args.mem, args.cpus, mode="meta")
-    build_fm_index(save_dir)
+    timings["prepare"] = time.time() - t
+    repair: dict[str, dict | None] = {}
+    for mode in ("data", "meta"):
+        t = time.time()
+        repair[mode] = build_sa_bwt(save_dir, temp_dir, args.mem, args.cpus, mode=mode)
+        timings[f"sa_bwt_{mode}"] = time.time() - t
+        if repair[mode] is not None:
+            timings[f"sa_repair_{mode}"] = repair[mode]["total_s"]
+    t = time.time()
+    build_fm_index(save_dir, args.cpus)
+    timings["fm_index"] = time.time() - t
+    write_manifest(
+        save_dir, shard_id, shard_files, spec, timings, args.cpus, sa_repair=repair
+    )
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
 
 
 def main() -> None:
@@ -688,8 +946,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--save_dir",
-        required=True,
-        help="Root output directory; each shard is written to save_dir/NN/.",
+        default=None,
+        help="Root output directory; each shard is written to save_dir/NN/. "
+        "Required unless --dry_run or --plan_only.",
     )
     parser.add_argument(
         "--temp_dir",
@@ -697,7 +956,10 @@ def main() -> None:
         help="Scratch space for intermediate files (defaults to save_dir).",
     )
     parser.add_argument(
-        "--num_shards", type=int, default=1, help="Number of index shards to create."
+        "--num_shards",
+        type=int,
+        default=1,
+        help="Target number of index shards (sets the size per shard).",
     )
     parser.add_argument(
         "--shard_id",
@@ -706,9 +968,40 @@ def main() -> None:
         help="Process only this shard (0-indexed). Useful for SLURM array jobs.",
     )
     parser.add_argument(
+        "--plan_file",
+        default=None,
+        help="Shard plan JSON (line ranges per shard). Loaded if it exists, "
+        "otherwise created. Defaults to save_dir/shards.json. Array jobs should "
+        "point at one shared path that a --plan_only job created first.",
+    )
+    parser.add_argument(
+        "--plan_only",
+        action="store_true",
+        help="Create (or validate) the shard plan, print the shard count, and exit.",
+    )
+    parser.add_argument(
+        "--dry_run",
+        action="store_true",
+        help="Print the number of shards from file sizes only and exit. "
+        "Uses the same packing as the real plan, so the count is exact.",
+    )
+    parser.add_argument(
         "--text_key",
         default="text",
         help="JSON field name containing the document text.",
+    )
+    meta = parser.add_mutually_exclusive_group()
+    meta.add_argument(
+        "--meta_keys",
+        nargs="+",
+        default=None,
+        help="Keep only these metadata fields (default: keep all non-text fields).",
+    )
+    meta.add_argument(
+        "--drop_meta_keys",
+        nargs="+",
+        default=[],
+        help="Drop these metadata fields (e.g. xml seg_langs for HPLT3).",
     )
     parser.add_argument(
         "--doc_sep",
@@ -728,7 +1021,7 @@ def main() -> None:
         "--mem",
         type=int,
         default=None,
-        help="Available memory in GiB (required unless --dry_run).",
+        help="Available memory in GiB (required when building shards).",
     )
     parser.add_argument(
         "--ulimit",
@@ -736,67 +1029,73 @@ def main() -> None:
         default=1_048_576,
         help="Target open-file-descriptor limit (capped at the system hard limit).",
     )
-    parser.add_argument(
-        "--dry_run",
-        action="store_true",
-        help="Print the number of shards that would be created and exit. "
-        "Uses only file sizes (no decompression). "
-        "Use this to set --array bounds before submitting a SLURM job.",
-    )
     args = parser.parse_args()
-
-    if args.dry_run:
-        all_files = collect_input_files(args.data_dir)
-        n = count_shards(all_files, args.num_shards)
-        print(n)
-        return
-
-    if args.mem is None:
-        parser.error("--mem is required unless --dry_run is set")
-
-    if sys.byteorder != "little":
-        raise RuntimeError("Only little-endian systems are supported.")
-
-    args.save_dir = args.save_dir.rstrip("/")
-    args.temp_dir = (args.temp_dir or args.save_dir).rstrip("/")
-    if args.batch_size <= 0:
-        raise ValueError(f"--batch_size must be positive, got {args.batch_size}")
-    if args.cpus <= 0:
-        raise ValueError(f"--cpus must be positive, got {args.cpus}")
-
-    try:
-        args.doc_sep = bytes.fromhex(args.doc_sep)
-    except ValueError:
-        raise ValueError(
-            f"--doc_sep must be a two-character hex string (e.g. 'ff'), got {args.doc_sep!r}"
-        )
-
-    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    target = min(args.ulimit, hard)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
-    log.info("File descriptor limit: %d (hard: %d).", target, hard)
 
     all_files = collect_input_files(args.data_dir)
     if not all_files:
         raise FileNotFoundError(
             f"No supported files found for --data_dir {args.data_dir!r}"
         )
+
+    if args.dry_run:
+        print(count_shards(all_files, args.num_shards))
+        return
+
+    building = not args.plan_only
+    if args.save_dir is None and (building or args.plan_file is None):
+        parser.error("--save_dir is required (or --plan_file with --plan_only)")
+    if building and args.mem is None:
+        parser.error("--mem is required unless --dry_run or --plan_only is set")
+    if sys.byteorder != "little":
+        raise RuntimeError("Only little-endian systems are supported.")
+    if args.batch_size <= 0:
+        raise ValueError(f"--batch_size must be positive, got {args.batch_size}")
+    if args.cpus <= 0:
+        raise ValueError(f"--cpus must be positive, got {args.cpus}")
+    try:
+        doc_sep = bytes.fromhex(args.doc_sep)
+    except ValueError:
+        raise ValueError(
+            f"--doc_sep must be a two-character hex string (e.g. 'ff'), got {args.doc_sep!r}"
+        )
+
+    if args.save_dir is not None:
+        args.save_dir = args.save_dir.rstrip("/")
+        args.temp_dir = (args.temp_dir or args.save_dir).rstrip("/")
+    plan_path = Path(args.plan_file or os.path.join(args.save_dir, "shards.json"))
+
     log.info(
         "Found %d source file(s), total %.2f GiB.",
         len(all_files),
         sum(s for _, s in all_files) / 1024**3,
     )
-
-    all_paths = [p for p, _ in all_files]
-    common_dir = os.path.commonpath(all_paths)
+    common_dir = os.path.commonpath([p for p, _ in all_files])
     if os.path.isfile(common_dir):
         common_dir = os.path.dirname(common_dir)
     log.info("Common source root: %s", common_dir)
 
-    shards = split_into_shards(all_files, args.num_shards)
-    shard_ids = [args.shard_id] if args.shard_id is not None else range(len(shards))
-    log.info("Split into %d shard(s).", len(shards))
+    plan = load_or_make_plan(
+        plan_path, all_files, args.num_shards, common_dir, args.cpus
+    )
+    shards = plan["shards"]
+    if args.plan_only:
+        print(len(shards))
+        return
 
+    spec = RecordSpec(
+        doc_sep=doc_sep,
+        text_key=args.text_key,
+        meta_keys=tuple(args.meta_keys) if args.meta_keys else None,
+        drop_meta_keys=tuple(args.drop_meta_keys),
+    )
+    log.info("Metadata fields: keep=%s drop=%s", spec.meta_keys, spec.drop_meta_keys)
+
+    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = min(args.ulimit, hard)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    log.info("File descriptor limit: %d (hard: %d).", target, hard)
+
+    shard_ids = [args.shard_id] if args.shard_id is not None else range(len(shards))
     for sid in shard_ids:
         if sid >= len(shards):
             log.info(
@@ -807,16 +1106,16 @@ def main() -> None:
             continue
         shard_save = os.path.join(args.save_dir, f"{sid:02d}")
         shard_temp = os.path.join(args.temp_dir, f"tmp_{sid:02d}")
-        shard_files = shards[sid]
-
         if (Path(shard_save) / "data.fm9").exists() and (
             Path(shard_save) / "meta.fm9"
         ).exists():
             log.info("Shard %02d: already complete, skipping.", sid)
             continue
 
-        log.info("Shard %02d: %d slice(s) -> %s", sid, len(shard_files), shard_save)
-        index_shard(shard_files, common_dir, shard_save, shard_temp, args)
+        log.info("Shard %02d: %d slice(s) -> %s", sid, len(shards[sid]), shard_save)
+        index_shard(
+            sid, shards[sid], plan["common_dir"], shard_save, shard_temp, spec, args
+        )
         shutil.rmtree(shard_temp, ignore_errors=True)
 
 

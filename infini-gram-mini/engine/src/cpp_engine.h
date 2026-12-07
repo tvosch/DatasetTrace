@@ -23,15 +23,22 @@
 
 #include <sdsl/suffix_arrays.hpp>
 
+#include <algorithm>
+#include <atomic>
 #include <cassert>
+#include <stdexcept>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <mutex>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -39,8 +46,77 @@
 namespace fs = std::filesystem;
 
 // FM-index type: wavelet-tree compressed suffix array with RRR-compressed BWT.
-// Sampling densities (32, 64) trade off SA/ISA lookup speed vs. index size.
-using index_t = sdsl::csa_wt<sdsl::wt_huff<sdsl::rrr_vector<127>>, 32, 64>;
+// SA / ISA sampling densities trade locate/extract speed against index size.
+// They must match the values the index was built with
+// (indexing/cpp/indexing.cpp; recorded in each shard's manifest.json). The
+// files do not store them, so a mismatch would load and silently return wrong
+// positions and text; check_sampling() refuses such an index instead.
+// 64/128 since 2026-12-04; indexes built before then are 32/64.
+#ifndef FM_SA_DENS
+#define FM_SA_DENS 64
+#endif
+#ifndef FM_ISA_DENS
+#define FM_ISA_DENS 128
+#endif
+using index_t = sdsl::csa_wt<sdsl::wt_huff<sdsl::rrr_vector<127>>, FM_SA_DENS, FM_ISA_DENS>;
+
+/**
+ * Throw if `idx` was not built with FM_SA_DENS / FM_ISA_DENS: sdsl stores
+ * ceil(n / dens) samples of each kind, so the counts give the densities away.
+ */
+inline void check_sampling(const index_t& idx, const std::string& path) {
+    const std::size_t n = idx.size();
+    if (n == 0) return;
+    const std::size_t sa_want = (n + FM_SA_DENS - 1) / FM_SA_DENS;
+    const std::size_t isa_want = (n + FM_ISA_DENS - 1) / FM_ISA_DENS;
+    const std::size_t sa_have = idx.sa_sample.size(), isa_have = idx.isa_sample.size();
+    if (sa_have != sa_want || isa_have != isa_want) {
+        const auto dens = [n](std::size_t have) {
+            return have ? std::to_string((n + have - 1) / have) : std::string("?");
+        };
+        throw std::runtime_error(
+            path + " was built with SA/ISA sampling about " + dens(sa_have) + "/" + dens(isa_have) +
+            ", but this engine is compiled for " + std::to_string(FM_SA_DENS) + "/" +
+            std::to_string(FM_ISA_DENS) + ". Rebuild the index or the engine (-DFM_SA_DENS, -DFM_ISA_DENS).");
+    }
+}
+
+/**
+ * madvise(advice) every mapping of the given files in this process; returns
+ * how many mappings were advised.
+ *
+ * Why: on a page fault in a file mapping the kernel also reads the pages
+ * around it, up to the device's read_ahead_kb (4 MB on Snellius). FM-index
+ * queries touch scattered 4 KB pages, so once the index is bigger than the
+ * page cache almost all of that is wasted and evicts useful pages: serving
+ * benchmark job 30191077 (205 GB index, 24 GB memory) read 7 GB/s from NVMe
+ * for 0.5 queries/s. MADV_RANDOM turns the read-around off.
+ */
+inline std::size_t madvise_files(const std::vector<std::string>& paths, int advice) {
+    std::vector<std::pair<dev_t, ino_t>> ids;
+    for (const auto& p : paths) {
+        struct stat st{};
+        if (stat(p.c_str(), &st) == 0) ids.emplace_back(st.st_dev, st.st_ino);
+    }
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    std::size_t advised = 0;
+    while (std::getline(maps, line)) {
+        unsigned long lo, hi, off, ino;
+        unsigned maj, mnr;
+        char perms[8];
+        if (std::sscanf(line.c_str(), "%lx-%lx %7s %lx %x:%x %lu", &lo, &hi, perms, &off, &maj, &mnr, &ino) != 7)
+            continue;
+        const dev_t dev = makedev(maj, mnr);
+        for (const auto& id : ids) {
+            if (id.first == dev && id.second == (ino_t)ino) {
+                if (madvise(reinterpret_cast<void*>(lo), hi - lo, advice) == 0) ++advised;
+                break;
+            }
+        }
+    }
+    return advised;
+}
 
 // ---------------------------------------------------------------------------
 // Data structures
@@ -122,6 +198,7 @@ public:
             } else {
                 sdsl::load_from_file_(*data_index, data_index_path);
             }
+            check_sampling(*data_index, data_index_path);
 
             // --- Data offset table (mmap'd uint64 array, one entry per document) ---
             const std::string data_offset_path = index_dir + "/data_offset";
@@ -149,6 +226,7 @@ public:
                 } else {
                     sdsl::load_from_file_(*meta_index, meta_index_path);
                 }
+                check_sampling(*meta_index, meta_index_path);
 
                 const std::string meta_offset_path = index_dir + "/meta_offset";
                 int meta_fd = open(meta_offset_path.c_str(), O_RDONLY);
@@ -170,7 +248,31 @@ public:
 
         _num_shards = _shards.size();
         assert(_num_shards > 0);
+
+        // mmap mode: no read-around on the index files (see madvise_files).
+        // INFINIGRAM_MADVISE=normal keeps the kernel default.
+        if (!_load_to_ram) {
+            const char* env = std::getenv("INFINIGRAM_MADVISE");
+            const std::string mode = env ? env : "random";
+            if (mode == "random") {
+                std::vector<std::string> paths;
+                for (const auto& dir : index_dirs) {
+                    paths.push_back(dir + "/data.fm9");
+                    paths.push_back(dir + "/data_offset");
+                    if (_get_metadata) {
+                        paths.push_back(dir + "/meta.fm9");
+                        paths.push_back(dir + "/meta_offset");
+                    }
+                }
+                _madvised_mappings = madvise_files(paths, MADV_RANDOM);
+            } else if (mode != "normal") {
+                throw std::runtime_error("INFINIGRAM_MADVISE must be 'random' or 'normal', got '" + mode + "'");
+            }
+        }
     }
+
+    /** Number of index mappings marked MADV_RANDOM (0 in RAM mode or with INFINIGRAM_MADVISE=normal). */
+    std::size_t madvised_mappings() const { return _madvised_mappings; }
 
     ~Engine() {
         for (auto& shard : _shards) {
@@ -237,6 +339,124 @@ public:
     /** Count occurrences of *query* across the entire corpus. */
     CountResult count(const std::string& query) const {
         return CountResult{.count = find(query).cnt};
+    }
+
+    /**
+     * find() that stops once *want* occurrences are found, for a search that
+     * shows only the first few documents. Shards are searched in rounds,
+     * each round's shards in parallel: first *first_round* shards, then as
+     * many as the hit rate so far says are needed for the rest, twice over
+     * (all remaining shards if nothing was found yet). The shard order starts
+     * at a shard picked by a hash of the query, so that different queries
+     * spread over the shards. Shards not searched get an empty segment, so
+     * cnt is a lower bound unless every shard was searched; exact counts
+     * need find(). Common queries touch a few shards instead of all; rare
+     * and absent ones are searched everywhere, in up to a few rounds.
+     */
+    FindResult find_first(const std::string& query, const std::size_t want,
+                          const std::size_t first_round) const {
+        if (query.empty() || want == 0 || first_round == 0 || first_round >= _num_shards) {
+            _early_stats[0]++;
+            _early_stats[1] += _num_shards;
+            return find(query);
+        }
+        std::vector<std::pair<std::size_t, std::size_t>> segment_by_shard(_num_shards, {0, 0});
+        const std::size_t start = std::hash<std::string>{}(query) % _num_shards;
+        std::size_t done = 0, cnt = 0, round = first_round;
+        while (done < _num_shards) {
+            const std::size_t b = std::min(round, _num_shards - done);
+            std::vector<std::thread> threads;
+            threads.reserve(b);
+            for (std::size_t i = done; i < done + b; ++i) {
+                const std::size_t s = (start + i) % _num_shards;
+                threads.emplace_back(&Engine::_find_thread, this, s, &query, &segment_by_shard[s]);
+            }
+            for (auto& t : threads) t.join();
+            for (std::size_t i = done; i < done + b; ++i) {
+                const auto& seg = segment_by_shard[(start + i) % _num_shards];
+                cnt += seg.second - seg.first;
+            }
+            done += b;
+            if (cnt >= want) break;
+            round = cnt == 0 ? _num_shards - done
+                             : std::max<std::size_t>(1, (2 * (want - cnt) * done + cnt - 1) / cnt);
+        }
+        _early_stats[0]++;
+        _early_stats[1] += done;
+        return FindResult{.cnt = cnt, .segment_by_shard = segment_by_shard};
+    }
+
+    /** find_first calls since the engine was loaded: {calls, shards searched in total}. */
+    std::vector<std::size_t> early_stats() const {
+        return {_early_stats[0].load(), _early_stats[1].load()};
+    }
+
+    /**
+     * find() for long queries with a shorter chain of dependent steps; same
+     * result as find(query) for every query (exact, not a heuristic).
+     *
+     * Why: find() does one backward-search step per byte, each waiting for
+     * the previous one, and with the index on disk each step is several page
+     * reads. A 1,024-byte query is a chain of 1,024 such steps in the shard
+     * that holds the text, although after ~50 bytes there is usually one
+     * match left (long_query_profile, jobs 30232254/30232257).
+     *
+     * How, per shard (shards in parallel, as in find):
+     *  1. Cut the query into k = min(ceil(len / piece_len), kMaxSplitPieces)
+     *     pieces of about equal length. Backward-search the last piece. Shards without it stop here
+     *     after as many steps as find() would have taken.
+     *  2. Backward-search the other k-1 pieces in parallel threads.
+     *  3. Take the piece with the fewest matches. If it has more than
+     *     max_candidates, finish like find(): continue the backward search
+     *     from the last piece's interval over the rest of the query.
+     *  4. Otherwise, for each candidate occurrence of that piece, locate its
+     *     text position p (SA sample, <= FM_SA_DENS LF steps), so the query
+     *     would start at q = p - offset. The query occurs at q iff for every
+     *     piece j, ISA[q + offset_j] lies in piece j's interval, i.e. the
+     *     suffix at q + offset_j starts with piece j. Each ISA lookup (ISA
+     *     sample, <= FM_ISA_DENS LF steps) runs in its own thread.
+     *  5. The ranks ISA[q] of the confirmed q form the query's SA interval.
+     * An LF step is one wavelet-tree traversal; a backward-search step is
+     * two (rank at both interval ends).
+     *
+     * Queries shorter than 2 * piece_len, and piece_len 0, go to find().
+     */
+    FindResult find_split(const std::string& query, const std::size_t piece_len,
+                          const std::size_t max_candidates) const {
+        const std::size_t len = query.size();
+        if (piece_len == 0 || len < 2 * piece_len) {
+            _split_stats[0].fetch_add(1, std::memory_order_relaxed);
+            return find(query);
+        }
+        // At most kMaxSplitPieces pieces (longer queries get longer pieces):
+        // a shard runs up to k - 1 + max_candidates * k threads.
+        const std::size_t k = std::min((len + piece_len - 1) / piece_len, kMaxSplitPieces);
+        std::vector<std::size_t> off(k + 1);
+        for (std::size_t j = 0; j <= k; ++j) off[j] = j * len / k;
+
+        std::vector<std::pair<std::size_t, std::size_t>> segment_by_shard(_num_shards);
+        std::vector<std::thread> threads;
+        threads.reserve(_num_shards);
+        for (std::size_t s = 0; s < _num_shards; ++s) {
+            threads.emplace_back(&Engine::_find_split_thread, this, s, &query, &off,
+                                 max_candidates, &segment_by_shard[s]);
+        }
+        for (auto& t : threads) t.join();
+
+        std::size_t cnt = 0;
+        for (const auto& seg : segment_by_shard) cnt += seg.second - seg.first;
+        return FindResult{.cnt = cnt, .segment_by_shard = segment_by_shard};
+    }
+
+    /**
+     * How find_split calls ended, since the engine was loaded: {short (went
+     * to find), shard searches that verified candidates, shard searches that
+     * fell back to a full backward search, shards where a piece was absent}.
+     */
+    std::vector<std::size_t> split_stats() const {
+        std::vector<std::size_t> out;
+        for (const auto& c : _split_stats) out.push_back(c.load());
+        return out;
     }
 
     /**
@@ -339,6 +559,125 @@ private:
     }
 
     /**
+     * Backward-search bytes [b, e) starting from the closed SA interval
+     * [l, r] (sdsl convention: empty when r + 1 == l). Stops when the
+     * interval is empty or *stop is set. Returns true if non-empty.
+     */
+    static bool _bs(const index_t& csa, const char* b, const char* e,
+                    std::size_t& l, std::size_t& r, const std::atomic<bool>* stop) {
+        while (b < e && r + 1 - l > 0) {
+            if (stop && stop->load(std::memory_order_relaxed)) return false;
+            --e;
+            sdsl::backward_search(csa, l, r, (index_t::char_type)*e, l, r);
+        }
+        return r + 1 - l > 0;
+    }
+
+    /** Worker thread: find_split for shard *s* (see find_split). */
+    void _find_split_thread(
+        const std::size_t s,
+        const std::string* const query,
+        const std::vector<std::size_t>* const offsets,
+        const std::size_t max_candidates,
+        std::pair<std::size_t, std::size_t>* const segment) const
+    {
+        const index_t& csa = *_shards[s].data_index;
+        const std::vector<std::size_t>& off = *offsets;
+        const char* q = query->data();
+        const std::size_t len = query->size(), k = off.size() - 1, n = csa.size();
+        *segment = {0, 0};
+
+        // 1. Last piece.
+        std::vector<std::size_t> L(k, 0), R(k, n - 1);
+        if (!_bs(csa, q + off[k - 1], q + off[k], L[k - 1], R[k - 1], nullptr)) return;
+
+        // 2. The other pieces, in parallel; stop all once one is absent.
+        std::atomic<bool> absent{false};
+        {
+            std::vector<std::thread> ts;
+            ts.reserve(k - 1);
+            for (std::size_t j = 0; j + 1 < k; ++j) {
+                ts.emplace_back([&, j] {
+                    if (!_bs(csa, q + off[j], q + off[j + 1], L[j], R[j], &absent)) absent = true;
+                });
+            }
+            for (auto& t : ts) t.join();
+        }
+        if (absent) {
+            _split_stats[3].fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+
+        // 3. Rarest piece; too many candidates -> finish the plain backward search.
+        std::size_t rp = 0;
+        for (std::size_t j = 1; j < k; ++j)
+            if (R[j] + 1 - L[j] < R[rp] + 1 - L[rp]) rp = j;
+        const std::size_t cand = R[rp] + 1 - L[rp];
+        const auto full = [&] {
+            _split_stats[2].fetch_add(1, std::memory_order_relaxed);
+            std::size_t l = L[k - 1], r = R[k - 1];
+            if (_bs(csa, q, q + off[k - 1], l, r, nullptr)) *segment = {l, r + 1};
+        };
+        if (cand > max_candidates) return full();
+
+        // 4a. Text position where the query would start, per candidate.
+        constexpr std::size_t NONE = static_cast<std::size_t>(-1);
+        std::vector<std::size_t> start(cand, NONE);
+        {
+            std::vector<std::thread> ts;
+            for (std::size_t i = 0; i < cand; ++i) {
+                ts.emplace_back([&, i] {
+                    const std::size_t p = csa[L[rp] + i];
+                    // The text is n - 1 bytes (plus the sentinel); the query must fit.
+                    if (p >= off[rp] && p - off[rp] + len <= n - 1) start[i] = p - off[rp];
+                });
+            }
+            for (auto& t : ts) t.join();
+        }
+
+        // 4b. ISA[start + off_j] in piece j's interval, for all other pieces.
+        // isa0[i] = ISA[start_i], the rank of the query occurrence.
+        std::vector<std::size_t> isa0(cand, NONE);
+        std::vector<char> ok(cand, 1);
+        std::mutex ok_mu;
+        {
+            std::vector<std::thread> ts;
+            for (std::size_t i = 0; i < cand; ++i) {
+                if (start[i] == NONE) { ok[i] = 0; continue; }
+                if (rp == 0) isa0[i] = L[0] + i;
+                for (std::size_t j = 0; j < k; ++j) {
+                    if (j == rp) continue;
+                    ts.emplace_back([&, i, j] {
+                        const std::size_t v = csa.isa[start[i] + off[j]];
+                        if (j == 0) isa0[i] = v;
+                        if (v < L[j] || v > R[j]) {
+                            std::lock_guard<std::mutex> g(ok_mu);
+                            ok[i] = 0;
+                        }
+                    });
+                }
+            }
+            for (auto& t : ts) t.join();
+        }
+
+        // 5. The confirmed ranks must be one contiguous interval.
+        std::size_t lo = NONE, hi = 0, m = 0;
+        for (std::size_t i = 0; i < cand; ++i) {
+            if (!ok[i]) continue;
+            lo = std::min(lo, isa0[i]);
+            hi = std::max(hi, isa0[i]);
+            ++m;
+        }
+        if (m == 0) {
+            _split_stats[1].fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (hi - lo + 1 != m) return full();  // cannot happen; be safe
+        _split_stats[1].fetch_add(1, std::memory_order_relaxed);
+        *segment = {lo, hi + 1};
+    }
+
+    /**
      * Extract bytes [start, end) from the FM-index of shard *s*.
      * For ranges >= 100 bytes, spawns up to 10 threads to extract in parallel.
      */
@@ -433,8 +772,13 @@ private:
     // Members
     // ------------------------------------------------------------------
 
+    static constexpr std::size_t kMaxSplitPieces = 16;  ///< see find_split
+
     std::vector<FMIndexShard> _shards;
     std::size_t               _num_shards;
+    std::size_t               _madvised_mappings = 0;
+    mutable std::atomic<std::size_t> _split_stats[4] = {};  ///< see split_stats()
+    mutable std::atomic<std::size_t> _early_stats[2] = {};  ///< see early_stats()
     bool                      _load_to_ram;
     bool                      _get_metadata;
 };

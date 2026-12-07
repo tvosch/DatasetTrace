@@ -63,6 +63,7 @@ RUN set -e && \
         pyarrow \
         numpy \
         zstandard \
+        orjson \
         flask \
         gradio \
         requests && \
@@ -72,8 +73,14 @@ RUN set -e && \
     cargo build --release && \
     cp target/release/rust_indexing /infini-gram-mini/src/indexing/rust_indexing && \
     \
-    # Recompile libsdsl.a (parallel_sdsl) with -fPIC \
+    # Recompile parallel_sdsl with -fPIC twice: OpenMP (libsdsl_omp.a) and \
+    # sequential reference (libsdsl.a). Without -DOPENMP every parallel_for \
+    # in parallel.hpp is a plain loop (audit I1). \
     cd /infini-gram-mini/third_party/parallel_sdsl/lib && \
+    g++ -std=c++17 -O2 -fPIC -fpermissive -DOPENMP -fopenmp \
+        -I/infini-gram-mini/third_party/parallel_sdsl/include \
+        -c *.cpp && \
+    rm -f libsdsl_omp.a && ar rcs libsdsl_omp.a *.o && rm -f *.o && \
     g++ -std=c++17 -O2 -fPIC -fpermissive \
         -I/infini-gram-mini/third_party/parallel_sdsl/include \
         -c *.cpp && \
@@ -86,11 +93,21 @@ RUN set -e && \
         -c *.cpp && \
     rm -f libsdsl.a && ar rcs libsdsl.a *.o && rm -f *.o && \
     \
-    # Build cpp_indexing \
+    # Build sa_repair (indexing.py step 2.4, audit I7) \
     cd /infini-gram-mini/src/indexing && \
-    g++ -std=c++17 -O3 \
+    g++ -std=c++17 -O3 -fopenmp cpp/sa_repair.cpp -o cpp/sa_repair && \
+    \
+    # Build cpp_indexing (OpenMP) and cpp_indexing_seq (reference) \
+    cd /infini-gram-mini/src/indexing && \
+    g++ -std=c++17 -O3 -DOPENMP -fopenmp -fpermissive \
         cpp/indexing.cpp \
         -o cpp/cpp_indexing \
+        -I/infini-gram-mini/third_party/parallel_sdsl/include \
+        -L/infini-gram-mini/third_party/parallel_sdsl/lib \
+        -l:libsdsl_omp.a -ldivsufsort -ldivsufsort64 && \
+    g++ -std=c++17 -O3 \
+        cpp/indexing.cpp \
+        -o cpp/cpp_indexing_seq \
         -I/infini-gram-mini/third_party/parallel_sdsl/include \
         -L/infini-gram-mini/third_party/parallel_sdsl/lib \
         -lsdsl -ldivsufsort -ldivsufsort64 && \
@@ -122,4 +139,4 @@ WORKDIR /infini-gram-mini/src/indexing
 
 # Default: run the indexing pipeline (pass args via docker run / compose command:)
 #   docker run infini-gram-mini --data_dir /data --save_dir /index
-ENTRYPOINT ["python3", "jobs/index_parquet.py"]
+ENTRYPOINT ["python3", "-m", "indexing.indexing"]

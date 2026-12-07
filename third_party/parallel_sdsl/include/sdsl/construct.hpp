@@ -29,6 +29,15 @@
 #include "construct_sa.hpp"
 #include "csa_sampling_strategy.hpp"
 #include <string>
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <stdexcept>
+#include <vector>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace sdsl
 {
@@ -117,6 +126,110 @@ void construct(t_index& idx, const std::string& file, cache_config& config, uint
 }
 
 // Specialization for CSAs
+//! SA and ISA samples of a CSA in one pass over the SA cache file
+//! (DatasetTrace, 2026-12-06).
+/*! Writes the same KEY_SAMPLED_SA and KEY_SAMPLED_ISA files as the
+ *  _sa_order_sampling(config) and _isa_sampling(config) constructors plus the
+ *  ISA width conversion construct() used to do. Those read the SA file
+ *  (~5 bytes per text byte) twice through int_vector_buffer, mostly on one
+ *  thread: 20 minutes for a 185 GB shard. Here OpenMP threads decode it from
+ *  a read-only mmap in chunks. Chunk boundaries fall on multiples of
+ *  64 * sa_dens SA positions, so no two threads write the same 64-bit word
+ *  of the packed SA samples; ISA samples go to a 64-bit array first (distinct
+ *  entries, since the SA is a permutation) and are packed afterwards in
+ *  64-entry aligned blocks.
+ */
+template<class t_index>
+void sample_sa_isa_one_pass(cache_config& config)
+{
+    auto start_time = std::chrono::high_resolution_clock::now();
+    auto event = memory_monitor::event("sample SA and ISA");
+    typedef _sa_order_sampling<t_index, 0> sa_sample_t;
+    typedef _isa_sampling<t_index, 0> isa_sample_t;
+    const uint64_t sa_dens = sa_sample_t::sample_dens, isa_dens = isa_sample_t::sample_dens;
+    const std::string sa_file = cache_file_name(conf::KEY_SA, config);
+    uint64_t n, w;
+    {
+        int_vector_buffer<> sa_buf(sa_file);
+        n = sa_buf.size();
+        w = sa_buf.width();
+    }
+    if (n == 0 || w == 0 || w > 57) {
+        throw std::runtime_error("sample_sa_isa_one_pass: unsupported SA file " + sa_file +
+                                 " (n=" + std::to_string(n) + ", width=" + std::to_string(w) + ")");
+    }
+    const int fd = open(sa_file.c_str(), O_RDONLY);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0) throw std::runtime_error("cannot open " + sa_file);
+    const uint64_t header = 9;  // int_vector<0>: size in bits (8 bytes) + width (1 byte)
+    if ((uint64_t)st.st_size < header + (n * w + 7) / 8) throw std::runtime_error("short SA file " + sa_file);
+    void* map = mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) throw std::runtime_error("cannot mmap " + sa_file);
+    madvise(map, st.st_size, MADV_SEQUENTIAL);
+    const uint8_t* data = (const uint8_t*)map + header;
+    const uint64_t data_len = (uint64_t)st.st_size - header;
+    const uint64_t mask = (1ULL << w) - 1;
+    // 8 bytes from the entry's first byte hold all w + (pos & 7) <= 64 bits
+    // (little-endian, as sdsl writes them). Near the end of the file only the
+    // bytes that exist are read.
+    auto get = [&](uint64_t i) -> uint64_t {
+        const uint64_t pos = i * w, byte = pos >> 3;
+        uint64_t v = 0;
+        if (byte + 8 <= data_len) std::memcpy(&v, data + byte, 8);
+        else std::memcpy(&v, data + byte, data_len - byte);
+        return (v >> (pos & 7)) & mask;
+    };
+
+    sa_sample_t sa_sample;
+    sa_sample.width(bits::hi(n) + 1);
+    sa_sample.resize((n + sa_dens - 1) / sa_dens);
+    std::vector<uint64_t> isa_tmp((n - 1) / isa_dens + 1, 0);
+    int_vector<0>& sa_ref = static_cast<int_vector<0>&>(sa_sample);
+    const uint64_t chunk = 64 * sa_dens * 1024;
+    const int64_t chunks = (int64_t)((n + chunk - 1) / chunk);
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int64_t c = 0; c < chunks; ++c) {
+        const uint64_t b = (uint64_t)c * chunk, e = std::min(n, b + chunk);
+        for (uint64_t i = b; i < e; ++i) {
+            const uint64_t v = get(i);
+            if (i % sa_dens == 0) sa_ref[i / sa_dens] = v;
+            if (v % isa_dens == 0) isa_tmp[v / isa_dens] = i;
+        }
+        // Drop this chunk's pages (only whole pages inside it): read once,
+        // they would otherwise stay mapped and count as resident memory
+        // (about 4-5 bytes per text byte) until the munmap below.
+        const uint64_t pg = (uint64_t)sysconf(_SC_PAGESIZE);
+        const uint64_t lo = (header + b * w / 8 + pg - 1) / pg * pg;
+        const uint64_t hi = (header + e * w / 8) / pg * pg;
+        if (hi > lo) madvise((uint8_t*)map + lo, hi - lo, MADV_DONTNEED);
+    }
+    munmap(map, st.st_size);
+    store_to_cache(sa_sample, conf::KEY_SAMPLED_SA, config);
+    register_cache_file(conf::KEY_SAMPLED_SA, config);
+    {
+        std::chrono::duration<double> d = std::chrono::high_resolution_clock::now() - start_time;
+        std::cout << "Step 6 (sampling SA, one pass with ISA): Done. Took " << d.count() << " seconds" << std::endl;
+    }
+
+    auto t7 = std::chrono::high_resolution_clock::now();
+    isa_sample_t isa_sample;
+    isa_sample.width(bits::hi(n) + 1);
+    isa_sample.resize(isa_tmp.size());
+    int_vector<0>& isa_ref = static_cast<int_vector<0>&>(isa_sample);
+    const int64_t blocks = (int64_t)((isa_tmp.size() + 65535) / 65536);
+#pragma omp parallel for schedule(static)
+    for (int64_t k = 0; k < blocks; ++k) {
+        const uint64_t b = (uint64_t)k * 65536, e = std::min<uint64_t>(isa_tmp.size(), b + 65536);
+        for (uint64_t j = b; j < e; ++j) isa_ref[j] = isa_tmp[j];
+    }
+    std::vector<uint64_t>().swap(isa_tmp);
+    store_to_cache(isa_sample, conf::KEY_SAMPLED_ISA, config);
+    register_cache_file(conf::KEY_SAMPLED_ISA, config);
+    std::chrono::duration<double> d = std::chrono::high_resolution_clock::now() - t7;
+    std::cout << "Step 7 (sample ISA, packing): Done. Took " << d.count() << " seconds" << std::endl;
+}
+
 template<class t_index>
 void construct(t_index& idx, const std::string& file, cache_config& config, uint8_t num_bytes, csa_tag)
 {
@@ -155,39 +268,7 @@ void construct(t_index& idx, const std::string& file, cache_config& config, uint
     {
         // (6, 7) sample SA and ISA
         if (!(cache_file_exists(conf::KEY_SAMPLED_SA, config) && cache_file_exists(conf::KEY_SAMPLED_ISA, config))) {
-            _sa_order_sampling<t_index, 0> sa_sample;
-            {
-                auto start_time = std::chrono::high_resolution_clock::now();
-                auto event = memory_monitor::event("sample SA");
-                _sa_order_sampling<t_index, 0> tmp_sa_sample(config);
-                sa_sample.swap(tmp_sa_sample);
-                store_to_cache(sa_sample, conf::KEY_SAMPLED_SA, config);
-                register_cache_file(conf::KEY_SAMPLED_SA, config);
-                auto end_time = std::chrono::high_resolution_clock::now();
-                auto duration = std::chrono::duration_cast<std::chrono::seconds>(end_time - start_time);
-                std::cout << "Step 6 (sampling SA): Done. Took " << duration.count() << " seconds" << std::endl;
-            }
-            {
-                auto start_time = std::chrono::high_resolution_clock::now();
-                auto event = memory_monitor::event("sample ISA");
-                _isa_sampling<t_index, 0> tmp_isa_sample(config, &sa_sample); // this one has 64 bits per element
-
-                // adjust to the appropriate ptr size
-                int_vector_buffer<>  sa_buf(cache_file_name(conf::KEY_SA, config));
-                auto n = sa_buf.size();
-                _isa_sampling<t_index, 0> isa_sample;
-                isa_sample.width(bits::hi(n)+1);
-                isa_sample.resize((n-1)/t_index::isa_sample_dens+1);
-                for (size_t i=0; i < isa_sample.size(); ++i) {
-                    static_cast<int_vector<0>&>(isa_sample)[i] = static_cast<int_vector<0>&>(tmp_isa_sample)[i];
-                }
-
-                store_to_cache(isa_sample, conf::KEY_SAMPLED_ISA, config);
-                register_cache_file(conf::KEY_SAMPLED_ISA, config);
-                auto end_time = std::chrono::high_resolution_clock::now();
-                auto duration = std::chrono::duration_cast<std::chrono::seconds>(end_time - start_time);
-                std::cout << "Step 7 (sample ISA): Done. Took " << duration.count() << " seconds" << std::endl;
-            }
+            sample_sa_isa_one_pass<t_index>(config);
         }
     }
     {

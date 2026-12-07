@@ -20,6 +20,8 @@ using namespace pybind11::literals;
 
 PYBIND11_MODULE(cpp_engine, m) {
     m.doc() = "FM-index query engine (C++ backend).";
+    m.attr("SA_DENS") = FM_SA_DENS;    // sampling this engine was compiled for
+    m.attr("ISA_DENS") = FM_ISA_DENS;
 
     py::class_<FindResult>(m, "FindResult")
         .def_readwrite("cnt",              &FindResult::cnt)
@@ -44,6 +46,22 @@ PYBIND11_MODULE(cpp_engine, m) {
              py::call_guard<py::gil_scoped_release>(),
              "query"_a,
              "Find the SA interval [lo, hi) per shard where query occurs.")
+        .def("find_split",
+             &Engine::find_split,
+             py::call_guard<py::gil_scoped_release>(),
+             "query"_a, "piece_len"_a, "max_candidates"_a,
+             "find() for long queries: pieces searched in parallel, then verified (exact).")
+        .def("find_first",
+             &Engine::find_first,
+             py::call_guard<py::gil_scoped_release>(),
+             "query"_a, "want"_a, "first_round"_a,
+             "find() that stops once want occurrences are found (cnt is then a lower bound).")
+        .def("early_stats",
+             &Engine::early_stats,
+             "find_first: [calls, shards searched in total].")
+        .def("split_stats",
+             &Engine::split_stats,
+             "find_split outcomes: [short, verified, fell back, piece absent].")
         .def("count",
              &Engine::count,
              py::call_guard<py::gil_scoped_release>(),
@@ -53,5 +71,8 @@ PYBIND11_MODULE(cpp_engine, m) {
              &Engine::get_doc_by_rank,
              py::call_guard<py::gil_scoped_release>(),
              "s"_a, "rank"_a, "needle_len"_a, "max_ctx_len"_a,
-             "Retrieve the document at position rank in the SA of shard s.");
+             "Retrieve the document at position rank in the SA of shard s.")
+        .def("madvised_mappings",
+             &Engine::madvised_mappings,
+             "Number of index mappings marked MADV_RANDOM (see INFINIGRAM_MADVISE).");
 }

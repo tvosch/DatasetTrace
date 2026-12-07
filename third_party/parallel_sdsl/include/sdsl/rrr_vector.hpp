@@ -97,6 +97,7 @@ class rrr_vector
 
         enum { block_size = t_bs };
     private:
+        static constexpr size_type _par_chunk = 2048;  // superblocks per parallel chunk (multiple of 64)
         size_type    m_size = 0;  // Size of the original bit_vector.
         rac_type     m_bt;     // Vector for the block types (bt). bt equals the
         // number of set bits in the block.
@@ -143,16 +144,49 @@ class rrr_vector
         */
         rrr_vector(const bit_vector& bv)
         {
+            // DatasetTrace (2026-12-06): parallel construction, bit-identical
+            // to the original sequential one. Superblocks made of t_k full
+            // blocks (all but the last one or two) are encoded by OpenMP
+            // threads in chunks of _par_chunk superblocks; the rest by the
+            // original code, continuing from the parallel part's totals.
+            // Chunks start at multiples of 64 superblocks (and 64 blocks), so
+            // threads never share a 64-bit word of m_bt, m_btnrp, m_rank or
+            // m_invert. In m_btnr, block numbers that touch the first or last
+            // word of a chunk's range are written after the parallel loop.
+            // The sequential version took most of the 33-minute wavelet-tree
+            // step of a 185 GB shard (rrr_vector<127>: 128-bit encoding).
             m_size = bv.size();
             int_vector<> bt_array;
             bt_array.width(bits::hi(t_bs)+1);
             bt_array.resize((m_size+t_bs)/((size_type)t_bs)); // blocks for the bt_array + a dummy block at the end,
             // if m_size%t_bs == 0
 
+            const size_type par_sb = (m_size / t_bs) / t_k;  // superblocks of full blocks only
+            const size_type nch = (par_sb + _par_chunk - 1) / _par_chunk;
+            std::vector<size_type> ch_btnr(nch + 1, 0), ch_rank(nch + 1, 0);
+
             // (1) calculate the block types and store them in m_bt
-            size_type pos = 0, i = 0, x;
-            size_type btnr_pos = 0;
-            size_type sum_rank = 0;
+#pragma omp parallel for schedule(dynamic, 1)
+            for (int64_t c = 0; c < (int64_t)nch; ++c) {
+                const size_type b0 = (size_type)c * _par_chunk * t_k;
+                const size_type b1 = std::min(par_sb, ((size_type)c + 1) * _par_chunk) * t_k;
+                size_type sbt = 0, srk = 0;
+                for (size_type b = b0; b < b1; ++b) {
+                    const uint16_t x = rrr_helper_type::get_bt(bv, b * t_bs, t_bs);
+                    bt_array[b] = x;
+                    srk += x;
+                    sbt += rrr_helper_type::space_for_bt(x);
+                }
+                ch_btnr[c + 1] = sbt;
+                ch_rank[c + 1] = srk;
+            }
+            for (size_type c = 0; c < nch; ++c) {
+                ch_btnr[c + 1] += ch_btnr[c];
+                ch_rank[c + 1] += ch_rank[c];
+            }
+            size_type pos = par_sb * t_k * t_bs, i = par_sb * t_k, x;
+            size_type btnr_pos = ch_btnr[nch];
+            size_type sum_rank = ch_rank[nch];
             while (pos + t_bs <= m_size) { // handle all blocks full blocks
                 bt_array[ i++ ] = x = rrr_helper_type::get_bt(bv, pos, t_bs);
                 sum_rank += x;
@@ -172,8 +206,56 @@ class rrr_vector
             m_invert = bit_vector((bt_array.size()+t_k-1)/t_k, 0);
 
             // (2) calculate block type numbers and pointers into btnr and rank samples
-            pos = 0; i = 0;
-            btnr_pos= 0, sum_rank = 0;
+            struct deferred_nr { size_type pos; number_type nr; uint16_t len; };
+            std::vector<std::vector<deferred_nr>> deferred(nch);
+#pragma omp parallel for schedule(dynamic, 1)
+            for (int64_t c = 0; c < (int64_t)nch; ++c) {
+                const size_type b0 = (size_type)c * _par_chunk * t_k;
+                const size_type b1 = std::min(par_sb, ((size_type)c + 1) * _par_chunk) * t_k;
+                size_type bpos = ch_btnr[c], srank = ch_rank[c];
+                const size_type first_word = ch_btnr[c] / 64;
+                const size_type last_word = ch_btnr[c + 1] > ch_btnr[c] ? (ch_btnr[c + 1] - 1) / 64 : first_word;
+                bool inv = false;
+                for (size_type b = b0; b < b1; ++b) {
+                    if ((b % t_k) == (size_type)0) {  // full superblock: b + t_k <= bt_array.size()
+                        m_btnrp[ b/t_k ] = bpos;
+                        m_rank[ b/t_k ] = srank;
+                        size_type gt_half_t_bs = 0;
+                        for (size_type j=b; j < b+t_k; ++j) {
+                            if (bt_array[j] > t_bs/2)
+                                ++gt_half_t_bs;
+                        }
+                        if (gt_half_t_bs > (t_k/2)) {
+                            m_invert[ b/t_k ] = 1;
+                            for (size_type j=b; j < b+t_k; ++j) {
+                                bt_array[j] = t_bs - bt_array[j];
+                            }
+                            inv = true;
+                        } else {
+                            inv = false;
+                        }
+                    }
+                    const uint16_t xb = bt_array[b];
+                    const uint16_t space_for_bt = rrr_helper_type::space_for_bt(xb);
+                    srank += (inv ? (t_bs - xb) : xb);
+                    if (space_for_bt) {
+                        number_type bin = rrr_helper_type::decode_btnr(bv, b * t_bs, t_bs);
+                        number_type nr = rrr_helper_type::bin_to_nr(bin);
+                        if (bpos / 64 == first_word || (bpos + space_for_bt - 1) / 64 == last_word) {
+                            deferred[c].push_back({bpos, nr, space_for_bt});
+                        } else {
+                            rrr_helper_type::set_bt(m_btnr, bpos, nr, space_for_bt);
+                        }
+                    }
+                    bpos += space_for_bt;
+                }
+            }
+            for (const auto& dv : deferred)
+                for (const auto& d : dv)
+                    rrr_helper_type::set_bt(m_btnr, d.pos, d.nr, d.len);
+
+            pos = par_sb * t_k * t_bs; i = par_sb * t_k;
+            btnr_pos = ch_btnr[nch], sum_rank = ch_rank[nch];
             bool invert = false;
             while (pos + t_bs <= m_size) {  // handle all full blocks
                 if ((i % t_k) == (size_type)0) {

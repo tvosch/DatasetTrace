@@ -27,6 +27,8 @@
 #include "select_support.hpp"
 #include "wt_helper.hpp"
 #include <vector>
+#include <chrono>
+#include <iostream>
 #include <utility>
 #include <tuple>
 #include "sequence.hpp"
@@ -252,6 +254,13 @@ class wt_pc
 		}
 	}
 
+        static void _wt_lap(std::chrono::high_resolution_clock::time_point& t, const char* what) {
+            auto now = std::chrono::high_resolution_clock::now();
+            std::chrono::duration<double> d = now - t;
+            std::cout << "Step " << what << ": Took " << d.count() << " seconds" << std::endl;
+            t = now;
+        }
+
     public:
 
         const size_type&       sigma = m_sigma;
@@ -320,7 +329,10 @@ class wt_pc
             if (0 == m_size)
                 return;
             // For parallel construction buffer needs to be in memory
+            // DatasetTrace (2026-12-06): time each phase (Step 5a-5f lines).
+            auto _t = std::chrono::high_resolution_clock::now();
             int_vector<tree_strat_type::int_width> s2(m_size);
+            _wt_lap(_t, "5a allocate");
             // O(n + |\Sigma|\log|\Sigma|) algorithm for calculating node sizes
             // TODO: C should also depend on the tree_strategy. C is just a mapping
             // from a symbol to its frequency. So a map<uint64_t,uint64_t> could be
@@ -328,12 +340,14 @@ class wt_pc
             std::vector<size_type> C;
             // 1. Count occurrences of characters
             calculate_character_occurences(s1, m_size, C); // TODO count in parallel
+            _wt_lap(_t, "5b count");
             // 2. Calculate effective alphabet size
             calculate_effective_alphabet_size(C, m_sigma);
             // 3. Generate tree shape
             size_type tree_size = construct_tree_shape(C);
             // 4. Generate wavelet tree bit sequence m_bv
             bit_vector temp_bv(tree_size, 0);
+            _wt_lap(_t, "5c tree shape + allocate bits");
 
             // START PERFORMANCE CRITCAL
             // Initializing starting position of wavelet tree nodes
@@ -343,13 +357,16 @@ class wt_pc
             }
             // start, len, source, destination, huff_tree_structure, output_wt
             this->build_recursive(0, m_size, s1, s2, (uint64_t*)temp_bv.data(), bv_node_pos, m_tree.root());
+            _wt_lap(_t, "5d fill bits");
             m_bv = bit_vector_type(std::move(temp_bv));
+            _wt_lap(_t, "5e compress (bit_vector_type)");
             // 5. Initialize rank and select data structures for m_bv
             this->construct_init_rank_select();
     	    // END PERFORMANCE CRITICAL
 
             // 6. Finish inner nodes by precalculating the bv_pos_rank values
             m_tree.init_node_ranks(m_bv_rank);
+            _wt_lap(_t, "5f rank/select + node ranks");
         }
 
 
