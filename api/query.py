@@ -32,15 +32,16 @@ import time
 # Output formatting
 # ---------------------------------------------------------------------------
 
+
 def _print_count(result: dict) -> None:
-    count   = result.get("count", 0)
+    count = result.get("count", 0)
     latency = result.get("latency", 0)
     print(f"Count:   {count:,}")
     print(f"Latency: {latency:.1f} ms")
 
 
 def _print_search(result: dict, query: str) -> None:
-    docs    = result.get("results", [])
+    docs = result.get("results", [])
     latency = result.get("latency", 0)
     print(f"Results: {len(docs)}  |  Latency: {latency:.1f} ms\n")
     for i, doc in enumerate(docs, 1):
@@ -50,7 +51,11 @@ def _print_search(result: dict, query: str) -> None:
         meta = doc.get("metadata", "")
         try:
             meta_obj = json.loads(meta) if isinstance(meta, str) else meta
-            source   = meta_obj.get("source", str(meta)) if isinstance(meta_obj, dict) else str(meta)
+            source = (
+                meta_obj.get("source", str(meta))
+                if isinstance(meta_obj, dict)
+                else str(meta)
+            )
         except Exception:
             source = str(meta)
 
@@ -67,9 +72,9 @@ def _print_search(result: dict, query: str) -> None:
 
 
 def _print_find(result: dict) -> None:
-    cnt      = result.get("cnt", 0)
+    cnt = result.get("cnt", 0)
     segments = result.get("segment_by_shard", [])
-    latency  = result.get("latency", 0)
+    latency = result.get("latency", 0)
     print(f"Count:   {cnt:,}")
     print(f"Latency: {latency:.1f} ms")
     for i, (lo, hi) in enumerate(segments):
@@ -80,8 +85,12 @@ def _print_find(result: dict) -> None:
 # Query backends
 # ---------------------------------------------------------------------------
 
-def _query_via_api(api_url: str, index: str, query_type: str, query: str, extra: dict) -> dict:
+
+def _query_via_api(
+    api_url: str, index: str, query_type: str, query: str, extra: dict
+) -> dict:
     import requests
+
     payload = {"index": index, "query_type": query_type, "query": query, **extra}
     try:
         r = requests.post(f"{api_url}/query", json=payload, timeout=60)
@@ -94,12 +103,15 @@ def _query_via_api(api_url: str, index: str, query_type: str, query: str, extra:
         sys.exit(1)
 
 
-def _query_direct(config_path: str, index_name: str, query_type: str, query: str, extra: dict) -> dict:
+def _query_direct(
+    config_path: str, index_name: str, query_type: str, query: str, extra: dict
+) -> dict:
     """Load the engine directly (no API server needed)."""
     try:
         from engine.src.engine import InfiniGramMiniEngine
     except ImportError:
         import os
+
         sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
         from engine.src.engine import InfiniGramMiniEngine
 
@@ -109,11 +121,14 @@ def _query_direct(config_path: str, index_name: str, query_type: str, query: str
     cfg = next((c for c in configs if c["name"] == index_name), None)
     if cfg is None:
         names = [c["name"] for c in configs]
-        print(f"Error: index {index_name!r} not found. Available: {names}", file=sys.stderr)
+        print(
+            f"Error: index {index_name!r} not found. Available: {names}",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     print(f"Loading index '{index_name}' …", file=sys.stderr)
-    t0     = time.perf_counter()
+    t0 = time.perf_counter()
     engine = InfiniGramMiniEngine(
         index_dirs=cfg["index_dirs"],
         load_to_ram=cfg["load_to_ram"],
@@ -137,7 +152,7 @@ def _query_direct(config_path: str, index_name: str, query_type: str, query: str
     if query_type == "search":
         for doc in result["results"]:
             if "error" not in doc:
-                text   = doc.get("text", "")
+                text = doc.get("text", "")
                 needle = query
                 spans: list[tuple[str, str | None]] = []
                 n = len(needle)
@@ -148,7 +163,7 @@ def _query_direct(config_path: str, index_name: str, query_type: str, query: str
                     if pos > 0:
                         spans.append((text[:pos], None))
                     spans.append((text[pos : pos + n], "0"))
-                    text = text[pos + n:]
+                    text = text[pos + n :]
                 if text:
                     spans.append((text, None))
                 doc["spans"] = spans
@@ -160,6 +175,7 @@ def _query_direct(config_path: str, index_name: str, query_type: str, query: str
 # CLI
 # ---------------------------------------------------------------------------
 
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Query an infini-gram-mini index from the command line.",
@@ -169,28 +185,50 @@ def main() -> None:
 
     # Source: either a local config file (direct engine load) or a running API server.
     src = parser.add_mutually_exclusive_group()
-    src.add_argument("--config",  default="api_config.json",
-                     help="Path to the index config JSON (loads engine directly, no server needed).")
-    src.add_argument("--api_url", default=None,
-                     help="Base URL of a running API server (e.g. http://localhost:5000).")
+    src.add_argument(
+        "--config",
+        default="api_config.json",
+        help="Path to the index config JSON (loads engine directly, no server needed).",
+    )
+    src.add_argument(
+        "--api_url",
+        default=None,
+        help="Base URL of a running API server (e.g. http://localhost:5000).",
+    )
 
-    parser.add_argument("--index", default=None,
-                        help="Index name to query (default: first entry in config).")
+    parser.add_argument(
+        "--index",
+        default=None,
+        help="Index name to query (default: first entry in config).",
+    )
 
     subparsers = parser.add_subparsers(dest="query_type", required=True)
 
     # count
-    p_count = subparsers.add_parser("count", help="Count occurrences of a query string.")
+    p_count = subparsers.add_parser(
+        "count", help="Count occurrences of a query string."
+    )
     p_count.add_argument("query", help="Query string.")
 
     # search
-    p_search = subparsers.add_parser("search", help="Search and print matching document contexts.")
-    p_search.add_argument("query",                                                  help="Query string.")
-    p_search.add_argument("--max_results", type=int, default=10,                   help="Maximum number of documents to return.")
-    p_search.add_argument("--max_ctx_len", type=int, default=200,                  help="Context window size in bytes.")
+    p_search = subparsers.add_parser(
+        "search", help="Search and print matching document contexts."
+    )
+    p_search.add_argument("query", help="Query string.")
+    p_search.add_argument(
+        "--max_results",
+        type=int,
+        default=10,
+        help="Maximum number of documents to return.",
+    )
+    p_search.add_argument(
+        "--max_ctx_len", type=int, default=200, help="Context window size in bytes."
+    )
 
     # find
-    p_find = subparsers.add_parser("find", help="Return raw suffix-array intervals per shard.")
+    p_find = subparsers.add_parser(
+        "find", help="Return raw suffix-array intervals per shard."
+    )
     p_find.add_argument("query", help="Query string.")
 
     args = parser.parse_args()
@@ -200,12 +238,16 @@ def main() -> None:
         # When using the API, fetch index list to pick a default if needed.
         if args.index is None:
             import requests
+
             try:
                 r = requests.get(f"{args.api_url}/indexes", timeout=10)
                 indexes = r.json().get("indexes", [])
                 args.index = indexes[0] if indexes else ""
             except Exception:
-                print("Error: could not fetch index list from API server.", file=sys.stderr)
+                print(
+                    "Error: could not fetch index list from API server.",
+                    file=sys.stderr,
+                )
                 sys.exit(1)
     else:
         if args.index is None:
@@ -220,9 +262,13 @@ def main() -> None:
 
     # Dispatch.
     if args.api_url:
-        result = _query_via_api(args.api_url, args.index, args.query_type, args.query, extra)
+        result = _query_via_api(
+            args.api_url, args.index, args.query_type, args.query, extra
+        )
     else:
-        result = _query_direct(args.config, args.index, args.query_type, args.query, extra)
+        result = _query_direct(
+            args.config, args.index, args.query_type, args.query, extra
+        )
 
     if "error" in result:
         print(f"Error: {result['error']}", file=sys.stderr)

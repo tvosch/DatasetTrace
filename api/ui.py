@@ -31,6 +31,7 @@ import requests
 # API helpers
 # ---------------------------------------------------------------------------
 
+
 def _post(api_url: str, payload: dict, timeout: int = 60) -> tuple[dict, int]:
     """POST *payload* to the API and return (response_dict, http_status)."""
     try:
@@ -76,7 +77,9 @@ def _render_doc(doc: dict, query: str) -> str:
     try:
         meta_obj = json.loads(meta_raw) if isinstance(meta_raw, str) else meta_raw
         meta_str = _html.escape(
-            meta_obj.get("source", str(meta_raw)) if isinstance(meta_obj, dict) else str(meta_raw)
+            meta_obj.get("source", str(meta_raw))
+            if isinstance(meta_obj, dict)
+            else str(meta_raw)
         )
     except Exception:
         meta_str = _html.escape(str(meta_raw))
@@ -95,14 +98,15 @@ def _render_doc(doc: dict, query: str) -> str:
     return (
         f'<div style="{_CARD_STYLE}">'
         f'<div style="{_META_STYLE}">{meta_str}</div>'
-        f'<div>{text_html}</div>'
-        f'</div>'
+        f"<div>{text_html}</div>"
+        f"</div>"
     )
 
 
 # ---------------------------------------------------------------------------
 # Tab implementations
 # ---------------------------------------------------------------------------
+
 
 def run_count(api_url: str, index: str, query: str) -> str:
     """Count tab: return markdown-formatted count result."""
@@ -111,11 +115,13 @@ def run_count(api_url: str, index: str, query: str) -> str:
     if not index:
         return "_Please select an index._"
 
-    data, status = _post(api_url, {"index": index, "query_type": "count", "query": query})
+    data, status = _post(
+        api_url, {"index": index, "query_type": "count", "query": query}
+    )
     if "error" in data:
         return f"**Error:** {data['error']}"
 
-    count   = data.get("count", 0)
+    count = data.get("count", 0)
     latency = data.get("latency", 0)
     return f"**{count:,}** occurrence(s)  \n_Latency: {latency:.1f} ms_"
 
@@ -133,13 +139,16 @@ def run_search(
     if not index:
         return "<p><em>Please select an index.</em></p>"
 
-    data, status = _post(api_url, {
-        "index":       index,
-        "query_type":  "search",
-        "query":       query,
-        "max_results": int(max_results),
-        "max_ctx_len": int(max_ctx_len),
-    })
+    data, status = _post(
+        api_url,
+        {
+            "index": index,
+            "query_type": "search",
+            "query": query,
+            "max_results": int(max_results),
+            "max_ctx_len": int(max_ctx_len),
+        },
+    )
 
     if "error" in data:
         return f"<p><strong>Error:</strong> {_html.escape(data['error'])}</p>"
@@ -149,8 +158,8 @@ def run_search(
         return "<p><em>No results found.</em></p>"
 
     latency = data.get("latency", 0)
-    header  = f"<p style='color:#666; font-size:12px;'>Showing {len(docs)} result(s) — {latency:.1f} ms</p>"
-    cards   = "".join(_render_doc(doc, query) for doc in docs)
+    header = f"<p style='color:#666; font-size:12px;'>Showing {len(docs)} result(s) — {latency:.1f} ms</p>"
+    cards = "".join(_render_doc(doc, query) for doc in docs)
     return header + cards
 
 
@@ -165,9 +174,9 @@ def run_find(api_url: str, index: str, query: str) -> str:
     if "error" in data:
         return f"**Error:** {data['error']}"
 
-    cnt      = data.get("cnt", 0)
+    cnt = data.get("cnt", 0)
     segments = data.get("segment_by_shard", [])
-    latency  = data.get("latency", 0)
+    latency = data.get("latency", 0)
 
     lines = [f"**Total occurrences:** {cnt:,}  \n_Latency: {latency:.1f} ms_\n"]
     for i, (lo, hi) in enumerate(segments):
@@ -178,6 +187,7 @@ def run_find(api_url: str, index: str, query: str) -> str:
 # ---------------------------------------------------------------------------
 # UI layout
 # ---------------------------------------------------------------------------
+
 
 def build_ui(api_url: str, index_names: list[str]) -> gr.Blocks:
     """Construct the Gradio interface."""
@@ -200,7 +210,9 @@ def build_ui(api_url: str, index_names: list[str]) -> gr.Blocks:
         # ---- Count tab ----
         with gr.Tab("Count"):
             gr.Markdown("Count how many times a query string appears in the corpus.")
-            q_count  = gr.Textbox(label="Query", placeholder="natural language processing")
+            q_count = gr.Textbox(
+                label="Query", placeholder="natural language processing"
+            )
             btn_count = gr.Button("Count", variant="primary")
             out_count = gr.Markdown()
 
@@ -217,13 +229,17 @@ def build_ui(api_url: str, index_names: list[str]) -> gr.Blocks:
 
         # ---- Search tab ----
         with gr.Tab("Search"):
-            gr.Markdown("Search for a query string and browse matching document contexts.")
+            gr.Markdown(
+                "Search for a query string and browse matching document contexts."
+            )
             q_search = gr.Textbox(label="Query", placeholder="transformer model")
             with gr.Row():
-                max_results = gr.Slider(1, 50,   value=10,  step=1,  label="Max results")
-                max_ctx_len = gr.Slider(50, 2000, value=200, step=50, label="Context (bytes)")
-            btn_search  = gr.Button("Search", variant="primary")
-            out_search  = gr.HTML()
+                max_results = gr.Slider(1, 50, value=10, step=1, label="Max results")
+                max_ctx_len = gr.Slider(
+                    50, 2000, value=200, step=50, label="Context (bytes)"
+                )
+            btn_search = gr.Button("Search", variant="primary")
+            out_search = gr.HTML()
 
             btn_search.click(
                 fn=lambda idx, q, mr, mc: run_search(api_url, idx, q, mr, mc),
@@ -242,7 +258,7 @@ def build_ui(api_url: str, index_names: list[str]) -> gr.Blocks:
                 "Return the raw suffix-array intervals per shard.  \n"
                 "Useful for debugging or building custom result retrieval."
             )
-            q_find   = gr.Textbox(label="Query", placeholder="large language models")
+            q_find = gr.Textbox(label="Query", placeholder="large language models")
             btn_find = gr.Button("Find", variant="primary")
             out_find = gr.Markdown()
 
@@ -264,17 +280,25 @@ def build_ui(api_url: str, index_names: list[str]) -> gr.Blocks:
 # Entry point
 # ---------------------------------------------------------------------------
 
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Launch the infini-gram-mini Gradio UI.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--api_url", default="http://localhost:5000",
-                        help="Base URL of the running API server.")
-    parser.add_argument("--port",    type=int, default=7860,
-                        help="Local port to serve the Gradio app on.")
-    parser.add_argument("--share",   action="store_true",
-                        help="Create a public Gradio share link (useful for demos).")
+    parser.add_argument(
+        "--api_url",
+        default="http://localhost:5000",
+        help="Base URL of the running API server.",
+    )
+    parser.add_argument(
+        "--port", type=int, default=7860, help="Local port to serve the Gradio app on."
+    )
+    parser.add_argument(
+        "--share",
+        action="store_true",
+        help="Create a public Gradio share link (useful for demos).",
+    )
     args = parser.parse_args()
 
     print(f"Fetching index list from {args.api_url} …")
