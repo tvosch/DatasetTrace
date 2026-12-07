@@ -30,14 +30,17 @@ infini-gram-mini/
 │   │       └── models.py
 │   └── indexing/
 │       ├── cpp/
-│       │   └── indexing.cpp       # Compiled to cpp_indexing binary
+│       │   └── indexing.cpp       # Compiled to cpp_indexing (OpenMP) and cpp_indexing_seq
 │       ├── rust_indexing          # Compiled Rust binary (built from third_party/suffix_array)
 │       └── indexing.py            # Core prepare / build_sa_bwt logic
 ├── scripts/
 │   ├── build_apptainer.sh         # SLURM script: builds the Apptainer image
 │   ├── infini_gram_mini.def       # Apptainer container definition
-│   ├── index_parquet.sh           # SLURM: single-job indexing
-│   └── index_parquet_array.sh     # SLURM: array-job indexing
+│   ├── submit_index.sh            # plan job + array job for one dataset (use this)
+│   ├── index_array.sh             # SLURM array task: build one shard
+│   ├── test_openmp_build.sh       # SLURM: A/B check of the OpenMP FM-index builder
+│   ├── index_parquet.sh           # SLURM template: single-job indexing
+│   └── index_parquet_array.sh     # SLURM template: array-job indexing
 ├── third_party/
 │   ├── nlohmann/                  # JSON header
 │   ├── parallel_sdsl/             # SDSL + divsufsort (used by indexing)
@@ -120,7 +123,7 @@ From the repo root:
 sbatch scripts/build_apptainer.sh
 ```
 
-The finished image is written to `<path>/infini_gram_mini.sif`.
+The finished image is written to `$OUTPUT_PATH/infini_gram_mini.sif` (default `/projects/0/hpmlprjs/$USER/containers`).
 
 #### 2. Run indexing
 
@@ -129,22 +132,24 @@ Via Python CLI:
 ```bash
 python -m indexing.indexing \
     --data_dir /path/to/parquet_files \
-    --save_dir /path/to/index_output
+    --save_dir /path/to/index_output \
+    --mem 300
 ```
 
 Via apptainer:
 
 ```bash
-apptainer run /path/to/infini_gram_mini.sif \
+apptainer run --bind /gpfs /path/to/infini_gram_mini.sif \
     --data_dir /path/to/parquet_files \
-    --save_dir /path/to/index_output
+    --save_dir /path/to/index_output \
+    --mem 300
+# equivalent: apptainer exec <sif> python3 -m indexing.indexing ...
 ```
 
-Or submit via SLURM:
+Or submit via SLURM (see "On Snellius" below):
 
 ```bash
-sbatch scripts/index_parquet.sh        # single job
-sbatch scripts/index_parquet_array.sh  # array job
+scripts/submit_index.sh NAME /path/to/data NUM_SHARDS   # plan job + array job
 ```
 
 #### 3. Query inside the container
@@ -222,7 +227,28 @@ python query.py --config api_config.json search "GPT" --max_results 5 --max_ctx_
 python query.py --config api_config.json find "natural language processing"
 ```
 
-### 3. (Optional) REST API server
+### 3. Query via Apptainer (no local install needed)
+
+`api/query_apptainer.py` wraps the container invocation so you don't have to write the `apptainer exec` command yourself.
+Point it at your `.sif` image and index directory and it handles the bind-mounts automatically.
+
+```bash
+# Count occurrences
+python api/query_apptainer.py count \
+    --sif /projects/0/hpmlprjs/$USER/containers/infini_gram_mini.sif \
+    --index-dir /path/to/index \
+    --query "natural language processing"
+
+# Search and retrieve matching document contexts
+python api/query_apptainer.py search \
+    --sif /projects/0/hpmlprjs/$USER/containers/infini_gram_mini.sif \
+    --index-dir /path/to/index \
+    --query "natural language processing" \
+    --max-results 5 \
+    --max-ctx-len 300
+```
+
+### 4. (Optional) REST API server
 
 Start the server:
 
@@ -281,59 +307,101 @@ engine.get_doc_by_rank(s=0, rank=442381579355, needle_len=27, max_ctx_len=200)
 Supported input formats: `.parquet` (with `text` column), `.jsonl`, `.json.gz`, `.zst`.
 
 ```bash
-cd infini-gram-mini/indexing
-python jobs/index_parquet.py \
-    --data_dir /path/to/parquet_files \
-    --save_dir /path/to/index_output \
-```
-
-The script automatically selects between the few-files and many-files pipeline depending on file count, and produces one index shard per entry in `save_dir/00/`, `save_dir/01/`, etc.
-
-### Tuning `--num_shards` for SLURM array jobs
-
-`--num_shards N` sets a **target size per shard** (`total_dataset_size / N`), not the exact shard count. Files larger than the target are split into line-range slices; the actual number of shards produced depends on how those slices pack together and can be less than N.
-
-Use `--dry_run` to check the actual count before submitting — it uses only file sizes (no decompression, completes in under a second):
-
-```bash
 python -m indexing.indexing \
     --data_dir /path/to/data \
-    --num_shards 20 \
-    --dry_run
-# → prints: 11
+    --save_dir /path/to/index_output \
+    --mem 300
 ```
 
-Then set `--array=0-10` instead of `--array=0-19` to avoid wasting jobs on shards that have nothing to do.
+The script picks the few-files or many-files prepare path by file count and writes one
+index shard per entry in `save_dir/00/`, `save_dir/01/`, etc. Each shard holds
+`data.fm9`, `data_offset`, `meta.fm9`, `meta_offset` and a `manifest.json` that records
+the input slices, metadata settings, builder binary, step timings and file sizes.
 
-**Memory sizing:** for compressed formats (`.zst`, `.json.gz`), corpus size per shard is typically 4–6× the on-disk slice size. Step 3 (FM-index / wavetree) needs roughly 2–3× corpus size in RAM. Target ≤ 50 GB corpus per shard to stay within 300 GB nodes.
-
-If you hit "too many open files":
+### On Snellius: plan once, then one array task per shard
 
 ```bash
-ulimit -n 1048576
-# or pass --ulimit 1048576 to the indexing script
+sbatch scripts/build_apptainer.sh            # once; image -> /projects/0/hpmlprjs/$USER/containers/
+
+scripts/submit_index.sh hplt3-nld /projects/0/hpmlprjs/$USER/datasets/nld_Latn 26 \
+    --drop_meta_keys xml seg_langs           # DRY=1 prints the sbatch commands only
 ```
 
----
+`submit_index.sh` runs a dry run for the exact shard count, submits one plan job that counts
+lines once and writes `INDEX_ROOT/NAME/shards.json`, then submits `scripts/index_array.sh`
+as an array that depends on it. Each task builds on node-local NVMe and copies the finished
+shard to `/projects/0/hpmlprjs/$USER/indexes/NAME/NN/` (renamed into place only when complete).
+Do not write final indexes to `/scratch-shared`: it is purged after 14 days without changes.
 
-## SLURM example
+### Tuning `--num_shards`
+
+`--num_shards N` sets a **target size per shard** (`total_input_size / N`), not the exact
+shard count. Files larger than half the target are cut into equal line-count pieces of at most
+`target / 2`; pieces are packed in file order and a shard closes once it reaches the target,
+so shards land between 1.0x and 1.5x the target and the count is at most N.
+
+`--dry_run` prints the exact count from file sizes only (it uses the same packing as the plan):
 
 ```bash
-#!/bin/bash
-#SBATCH --job-name=index
-#SBATCH --partition=your_partition
-#SBATCH --nodes=1
-#SBATCH --time=20:00:00
-#SBATCH --cpus-per-task=64
-
-cd /path/to/infini-gram-mini/infini-gram-mini/indexing
-python jobs/index_parquet.py \
-    --data_dir /path/to/data \
-    --save_dir /path/to/index \
-    --num_shards 10 \
-    --mem 500 \
-    --cpus $SLURM_CPUS_PER_TASK
+python -m indexing.indexing --data_dir /path/to/data --num_shards 26 --dry_run
+# -> 20
 ```
+
+`--plan_only` counts lines (in parallel, binary newline counting) for files that get split and
+writes the plan; `--plan_file` points every task at the same plan. A plan made for other input
+files or another `--num_shards` is refused; delete it to re-plan.
+
+**Memory sizing:** keep corpus text per shard at or below about 50 GB on 336 GiB genoa nodes
+(HPLT2 shards of 40-48 GB built fine with `--mem 300`). For HPLT3 `.zst`, text is about 3x the
+compressed size once `xml` is dropped, so target 12-16 GB of compressed input per shard
+(`--num_shards 26` for the 270 GB Dutch set).
+
+### Metadata fields
+
+Every non-text field is stored as metadata and gets its own FM-index (`meta.fm9`), so large
+fields cost build time and disk. Use `--meta_keys k1 k2 ...` to keep only some fields, or
+`--drop_meta_keys k1 k2 ...` to remove some. HPLT3's `xml` field is larger than the text itself:
+always drop it (`--drop_meta_keys xml seg_langs`).
+
+### FM-index builder threads
+
+The container ships two builders: `cpp/cpp_indexing` (OpenMP, uses `--cpus` threads) and
+`cpp/cpp_indexing_seq` (sequential reference). Select one with `INFINIGRAM_CPP_INDEXING=/path`.
+`sbatch scripts/test_openmp_build.sh` builds one file with both and checks the outputs match.
+
+### Serving from disk (mmap)
+
+With `load_to_ram=False` the engine memory-maps the index and marks the mappings
+`MADV_RANDOM`, so a page fault reads only that page instead of up to `read_ahead_kb`
+(4 MB on Snellius) around it. This matters once the index is bigger than the page cache: in
+`scripts/bench/serve_bench.sh lowmem` (205 GB index, 24 GB memory) it raised throughput from
+under 1 to 90-230 count queries/s. `INFINIGRAM_MADVISE=normal` restores the kernel default.
+Serve from local disk: the same query from GPFS took 30 s. Benchmark with
+`scripts/bench/serve_bench.sh` (see `CHANGELOG.md`).
+
+### FM-index sampling
+
+`data.fm9` / `meta.fm9` keep one suffix-array sample per 64 rows (locate) and one inverse sample per
+128 text positions (extract): `FM_SA_DENS` / `FM_ISA_DENS` in `indexing/cpp/indexing.cpp` and
+`engine/src/cpp_engine.h`. Builder and engine must agree; the engine refuses an index built with
+other values, and `manifest.json` records them (`fm_sampling`). Indexes from before 2026-12-04 are
+32/64 and must be rebuilt. `scripts/test_sampling.sh` measures size and speed for other values.
+
+### Suffix-array repair (step 2.4)
+
+`rust_indexing` sorts suffixes by their first 1,000 bytes only, so suffixes that share more
+(repeated boilerplate, duplicated documents; 2-10% of rows in HPLT3) came out in arbitrary
+order, and the FM-index returned wrong text for them. Step 2.4 runs `cpp/sa_repair`, which
+re-sorts those rows by full comparison and fixes their BWT bytes in place. It is logged as
+`2.4 sa_repair` and its counts (plus CPU time, page faults and time per group size, under
+`profile`) are saved in `manifest.json` under `sa_repair`. It uses every core the job may use,
+not just `--cpus`, and works through the suffix array front to back: about 8 min for a 38 GB
+shard on 192 cores. `scripts/bench/profile_sa_repair.sh` profiles it on one shard. Indexes built
+before this step (all builds up to 2026-12-04) have the problem; rebuild them.
+`INFINIGRAM_SA_REPAIR=/path` selects another binary; `INFINIGRAM_SA_REPAIR=off` skips the step
+(tests only). `scripts/bench/check_sa.cpp` proves a suffix array and BWT are exact.
+
+If you hit "too many open files": pass `--ulimit 1048576` (capped at the hard limit).
 
 ---
 
