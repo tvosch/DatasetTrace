@@ -3,7 +3,7 @@
 #SBATCH --partition=genoa
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=32
+#SBATCH --cpus-per-task=16
 #SBATCH --time=01:30:00
 
 # ---------------------------------------------------------------------------
@@ -13,7 +13,10 @@
 PROJECT_DIR=$PWD
 
 # Where to write the finished .sif image
-OUTPUT_PATH=/scratch-shared/$USER
+# /scratch-shared is purged after 14 days without changes (the previous image
+# was lost that way), so keep the image in project space by default.
+OUTPUT_PATH=${OUTPUT_PATH:-/projects/0/hpmlprjs/$USER/containers}
+mkdir -p "$OUTPUT_PATH"
 IMAGE_NAME=infini_gram_mini.sif
 
 # Apptainer cache/tmp — use fast local RAM disk to avoid GPFS thrashing

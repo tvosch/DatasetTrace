@@ -12,7 +12,7 @@ services:
   # Index a dataset
   #
   #   docker compose run --rm index \
-  #       --data_dir /data --save_dir /index --num_shards 10 --cpus 16
+  #       --data_dir /data --save_dir /index --num_shards 10 --cpus 16 --mem 64
   #
   # Set DATA_DIR / INDEX_DIR on the host (or edit the paths below).
   # ---------------------------------------------------------------------------
@@ -24,7 +24,7 @@ services:
     volumes:
       - ${DATA_DIR:-/tmp/data}:/data
       - ${INDEX_DIR:-/tmp/index}:/index
-    command: ["--data_dir", "/data", "--save_dir", "/index"]
+    command: ["--data_dir", "/data", "--save_dir", "/index", "--mem", "${INDEX_MEM_GIB:-16}"]
 
   # ---------------------------------------------------------------------------
   # Query an existing index (count / search)
