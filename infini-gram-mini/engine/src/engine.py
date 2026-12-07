@@ -2,9 +2,23 @@ from __future__ import annotations
 
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 from .models import CountResponse, DocResponse, EngineResponse, FindResponse
 from .cpp_engine import Engine
+
+# find(split=True): queries shorter than SPLIT_MIN_LEN bytes are searched as
+# usual (at 256 bytes = 2 pieces the split gave no lower latency and less
+# throughput: serve_bench jobs 30233462/30233463); piece length in bytes; and
+# the most occurrences of the rarest piece that are verified one by one
+# before falling back to the plain search.
+SPLIT_MIN_LEN = 512
+SPLIT_PIECE_LEN = 128
+SPLIT_MAX_CANDIDATES = 4
+
+# search(early_stop=True): shards searched in the first round (C++
+# Engine::find_first); later rounds are sized from the hit rate.
+EARLY_FIRST_ROUND = 8
 
 _REQUIRED_FILES = ("data.fm9", "data_offset")
 _REQUIRED_FILES_WITH_META = ("data.fm9", "data_offset", "meta.fm9", "meta_offset")
@@ -58,6 +72,11 @@ class InfiniGramMiniEngine:
         self._engine = Engine(index_dirs, load_to_ram, get_metadata)
 
     @property
+    def madvised_mappings(self) -> int:
+        """Index mappings marked MADV_RANDOM (mmap mode; INFINIGRAM_MADVISE=normal disables)."""
+        return self._engine.madvised_mappings()
+
+    @property
     def num_shards(self) -> int:
         """Number of index shards loaded."""
         return len(self._index_dirs)
@@ -76,17 +95,42 @@ class InfiniGramMiniEngine:
     def __exit__(self, *_: object) -> None:
         pass
 
-    def find(self, query: str) -> EngineResponse[FindResponse]:
-        """Return the suffix-array interval [lo, hi) per shard where *query* occurs."""
+    @property
+    def split_stats(self) -> dict[str, int]:
+        """Outcomes of split searches so far (see find(split=True))."""
+        short, verified, fallback, absent = self._engine.split_stats()
+        return {"short": short, "verified": verified, "fallback": fallback, "absent": absent}
+
+    @property
+    def early_stats(self) -> dict[str, int]:
+        """search(early_stop=True) so far: calls and shards searched in total."""
+        calls, shards = self._engine.early_stats()
+        return {"calls": calls, "shards_searched": shards}
+
+    def find(self, query: str, split: bool = False) -> EngineResponse[FindResponse]:
+        """Return the suffix-array interval [lo, hi) per shard where *query* occurs.
+
+        split=True: for queries of at least SPLIT_MIN_LEN bytes, search
+        pieces of the query in parallel and verify where they meet, instead of
+        one byte-by-byte chain (C++ Engine::find_split). Same result; lower
+        latency for one long query when the index is on disk, more total work
+        per query (so lower throughput on a fully loaded server). Shorter
+        queries are searched as usual.
+        """
         if not isinstance(query, str):
             raise TypeError(f"query must be str, got {type(query).__name__!r}")
-        result = self._engine.find(query)
+        if split and len(query.encode()) >= SPLIT_MIN_LEN:
+            result = self._engine.find_split(query, SPLIT_PIECE_LEN, SPLIT_MAX_CANDIDATES)
+        else:
+            result = self._engine.find(query)
         return {"cnt": result.cnt, "segment_by_shard": result.segment_by_shard}
 
-    def count(self, query: str) -> EngineResponse[CountResponse]:
-        """Return the number of times *query* appears in the indexed corpus."""
+    def count(self, query: str, split: bool = False) -> EngineResponse[CountResponse]:
+        """Return the number of times *query* appears in the indexed corpus (split: see find)."""
         if not isinstance(query, str):
             raise TypeError(f"query must be str, got {type(query).__name__!r}")
+        if split and len(query.encode()) >= SPLIT_MIN_LEN:
+            return {"count": self._engine.find_split(query, SPLIT_PIECE_LEN, SPLIT_MAX_CANDIDATES).cnt}
         result = self._engine.count(query)
         return {"count": result.count}
 
@@ -141,31 +185,54 @@ class InfiniGramMiniEngine:
         query: str,
         max_results: int = 10,
         max_ctx_len: int = 200,
+        max_parallel: int | None = None,
+        split: bool = False,
+        early_stop: bool = False,
     ) -> list[EngineResponse[DocResponse]]:
-        """Find occurrences and retrieve up to *max_results* documents round-robin across shards."""
-        find_result = self.find(query)
+        """Find occurrences and retrieve up to *max_results* documents round-robin across shards.
+
+        The documents are fetched concurrently on up to *max_parallel* threads
+        (default: one per document; 1 fetches them one after the other). Each
+        fetch is a locate + extract of mostly uncached index pages, and the C++
+        call releases the GIL, so this cuts the latency of a search to about
+        that of its slowest fetch. The result order is the same either way.
+        split: passed to find().
+        early_stop: search shards in rounds and stop once *max_results*
+        occurrences are found (C++ Engine::find_first): far fewer shards
+        searched for common queries; the documents then come from the
+        searched shards only. Ignores split.
+        """
+        if early_stop and query:
+            r = self._engine.find_first(query, max_results, EARLY_FIRST_ROUND)
+            find_result = {"cnt": r.cnt, "segment_by_shard": r.segment_by_shard}
+        else:
+            find_result = self.find(query, split=split)
         if "error" in find_result:
             return [find_result]  # type: ignore[list-item]
 
         needle_len = len(query.encode())
-        docs: list[EngineResponse[DocResponse]] = []
 
+        # Pick (shard, rank) pairs round-robin across shards, in result order.
         segments = find_result["segment_by_shard"]
         pointers = [lo for lo, _ in segments]
         ends = [hi for _, hi in segments]
-
-        while len(docs) < max_results:
+        picks: list[tuple[int, int]] = []
+        while len(picks) < max_results:
             advanced = False
             for s in range(self.num_shards):
-                if len(docs) >= max_results:
+                if len(picks) >= max_results:
                     break
                 if pointers[s] < ends[s]:
-                    docs.append(
-                        self.get_doc_by_rank(s, pointers[s], needle_len, max_ctx_len)
-                    )
+                    picks.append((s, pointers[s]))
                     pointers[s] += 1
                     advanced = True
             if not advanced:
                 break
 
-        return docs
+        workers = min(len(picks), max_parallel or len(picks))
+        if workers <= 1:
+            return [self.get_doc_by_rank(s, r, needle_len, max_ctx_len) for s, r in picks]
+        with ThreadPoolExecutor(workers) as ex:
+            return list(
+                ex.map(lambda p: self.get_doc_by_rank(p[0], p[1], needle_len, max_ctx_len), picks)
+            )
