@@ -54,6 +54,7 @@
 #include "sdsl_concepts.hpp"
 #include "config.hpp"
 #include <string>
+#include <vector>
 
 namespace sdsl
 {
@@ -164,6 +165,13 @@ class byte_alphabet
          */
         byte_alphabet(int_vector_buffer<8>& text_buf, int_vector_size_type len);
 
+        //! Construct from an in-memory byte vector (DatasetTrace, 2026-12-06).
+        /*! Same result as the int_vector_buffer constructor, but counts the
+         *  bytes with OpenMP threads straight from memory: reading a 185 GB
+         *  BWT through int_vector_buffer::operator[] took 41 minutes.
+         */
+        byte_alphabet(const int_vector<8>& text, int_vector_size_type len);
+
         byte_alphabet(const byte_alphabet&);
         byte_alphabet(byte_alphabet&& b) : byte_alphabet()
         {
@@ -179,6 +187,53 @@ class byte_alphabet
 
         void load(std::istream& in);
 };
+
+//! Occurrences of each byte value in p[0..n), counted with OpenMP threads
+//! when compiled with -fopenmp (DatasetTrace, 2026-12-06).
+inline std::vector<uint64_t> parallel_byte_counts(const uint8_t* p, uint64_t n)
+{
+    std::vector<uint64_t> total(256, 0);
+#pragma omp parallel
+    {
+        uint64_t local[256] = {0};
+#pragma omp for schedule(static)
+        for (uint64_t i = 0; i < n; ++i) ++local[p[i]];
+#pragma omp critical
+        for (int c = 0; c < 256; ++c) total[c] += local[c];
+    }
+    return total;
+}
+
+inline byte_alphabet::byte_alphabet(const int_vector<8>& text, int_vector_size_type len):
+    char2comp(m_char2comp), comp2char(m_comp2char), C(m_C), sigma(m_sigma)
+{
+    // Same steps as byte_alphabet(int_vector_buffer<8>&, len) in
+    // lib/csa_alphabet_strategy.cpp; only the counting differs.
+    m_sigma = 0;
+    if (0 == len or 0 == text.size())
+        return;
+    assert(len <= text.size());
+    util::assign(m_C        , int_vector<64>(257, 0));
+    util::assign(m_char2comp, int_vector<8>(256,0));
+    util::assign(m_comp2char, int_vector<8>(256,0));
+    const std::vector<uint64_t> cnt = parallel_byte_counts((const uint8_t*)text.data(), len);
+    for (int c = 0; c < 256; ++c) m_C[c] = cnt[c];
+    assert(1 == m_C[0]); // null-byte should occur exactly once
+    m_sigma = 0;
+    for (int i=0; i<256; ++i)
+        if (m_C[i]) {
+            m_char2comp[i]      = m_sigma;
+            m_comp2char[sigma]  = i;
+            m_C[m_sigma]        = m_C[i];
+            ++m_sigma;
+        }
+    m_comp2char.resize(m_sigma);
+    m_C.resize(m_sigma+1);
+    for (int i=(int)m_sigma; i > 0; --i) m_C[i] = m_C[i-1];
+    m_C[0] = 0;
+    for (int i=1; i <= (int)m_sigma; ++i) m_C[i] += m_C[i-1];
+    assert(C[sigma]==len);
+}
 
 
 //! A space-efficient representation for byte alphabets.

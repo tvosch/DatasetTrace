@@ -28,6 +28,8 @@
 #include "fast_cache.hpp"
 #include "csa_sampling_strategy.hpp"
 #include "csa_alphabet_strategy.hpp"
+#include <chrono>
+#include <type_traits>
 #include <iostream>
 #include <algorithm> // for std::swap
 #include <cassert>
@@ -304,29 +306,43 @@ csa_wt<t_wt, t_dens, t_inv_dens, t_sa_sample_strat, t_isa, t_alphabet_strat>::cs
     if (!cache_file_exists(key_trait<alphabet_type::int_width>::KEY_BWT, config)) {
         return;
     }
+    // DatasetTrace (2026-12-06): load the BWT into memory once, before the
+    // alphabet, and count the bytes for a byte alphabet from memory with
+    // threads (byte_alphabet(const int_vector<8>&, len)). The alphabet used to
+    // read the BWT file byte by byte through int_vector_buffer: 41 minutes
+    // for a 185 GB shard. The wavelet tree below loaded the BWT anyway.
+    int_vector<alphabet_type::int_width> bwt;
+    {
+        auto start_time = std::chrono::high_resolution_clock::now();
+        auto event = memory_monitor::event("load BWT");
+        load_from_cache(bwt, key_trait<alphabet_type::int_width>::KEY_BWT, config);
+        std::chrono::duration<double> d = std::chrono::high_resolution_clock::now() - start_time;
+        std::cout << "Step 4a (load BWT): Done. Took " << d.count() << " seconds" << std::endl;
+    }
     {
         auto start_time = std::chrono::high_resolution_clock::now();
         auto event = memory_monitor::event("construct csa-alpbabet");
-        int_vector_buffer<alphabet_type::int_width> bwt_buf(cache_file_name(key_trait<alphabet_type::int_width>::KEY_BWT,config));
-        size_type n = bwt_buf.size();
-        alphabet_type tmp_alphabet(bwt_buf, n);
-        m_alphabet.swap(tmp_alphabet);
-        auto end_time = std::chrono::high_resolution_clock::now();
-        auto duration = std::chrono::duration_cast<std::chrono::seconds>(end_time - start_time);
-        std::cout << "Step 4 (csa-alphabet): Done. Took " << duration.count() << " seconds" << std::endl;
+        if constexpr (std::is_same<alphabet_type, byte_alphabet>::value) {
+            alphabet_type tmp_alphabet(bwt, bwt.size());
+            m_alphabet.swap(tmp_alphabet);
+        } else {
+            int_vector_buffer<alphabet_type::int_width> bwt_buf(cache_file_name(key_trait<alphabet_type::int_width>::KEY_BWT,config));
+            size_type n = bwt_buf.size();
+            alphabet_type tmp_alphabet(bwt_buf, n);
+            m_alphabet.swap(tmp_alphabet);
+        }
+        std::chrono::duration<double> d = std::chrono::high_resolution_clock::now() - start_time;
+        std::cout << "Step 4 (csa-alphabet): Done. Took " << d.count() << " seconds" << std::endl;
     }
     {
         auto start_time = std::chrono::high_resolution_clock::now();
         auto event = memory_monitor::event("construct wavelet tree");
-        int_vector<alphabet_type::int_width> bwt;
-        load_from_cache(bwt, key_trait<alphabet_type::int_width>::KEY_BWT, config);
-        // std::cout << "bwt size = " << bwt.size() << ", width = " << (int)(bwt.width()) << std::endl;
         size_type n = bwt.size();
         wavelet_tree_type tmp_wt(bwt, n);
         m_wavelet_tree.swap(tmp_wt);
-        auto end_time = std::chrono::high_resolution_clock::now();
-        auto duration = std::chrono::duration_cast<std::chrono::seconds>(end_time - start_time);
-        std::cout << "Step 5 (wavetree): Done. Took " << duration.count() << " seconds" << std::endl;
+        int_vector<alphabet_type::int_width>().swap(bwt);  // free it, as before
+        std::chrono::duration<double> d = std::chrono::high_resolution_clock::now() - start_time;
+        std::cout << "Step 5 (wavetree): Done. Took " << d.count() << " seconds" << std::endl;
     }
     {
         auto event = memory_monitor::event("sample SA");
