@@ -8,6 +8,18 @@
 #include <iomanip>
 #include <chrono>
 
+// FM-index SA / ISA sampling: one suffix-array sample per FM_SA_DENS rows
+// (locate), one inverse sample per FM_ISA_DENS text positions (extract).
+// Must match engine/src/cpp_engine.h, which refuses an index built with other
+// values. 64/128 since 2026-12-04 (was 32/64): index about 24% smaller, warm
+// locate/extract still about 1-3 ms (scripts/test_sampling.sh, CHANGELOG).
+#ifndef FM_SA_DENS
+#define FM_SA_DENS 64
+#endif
+#ifndef FM_ISA_DENS
+#define FM_ISA_DENS 128
+#endif
+
 using namespace sdsl;
 using namespace std;
 using namespace std::chrono;
@@ -16,8 +28,8 @@ using namespace std::chrono;
 int construct(string index_dir) {
     string index_file = index_dir + "/data.fm9";
     string meta_index_file = index_dir + "/meta.fm9";
-    csa_wt<wt_huff<rrr_vector<127> >, 32, 64> fm_index;
-    csa_wt<wt_huff<rrr_vector<127> >, 32, 64> metadata_index;
+    csa_wt<wt_huff<rrr_vector<127> >, FM_SA_DENS, FM_ISA_DENS> fm_index;
+    csa_wt<wt_huff<rrr_vector<127> >, FM_SA_DENS, FM_ISA_DENS> metadata_index;
 
     if (!load_from_file(fm_index, index_file)) {
         memory_monitor::start();
@@ -44,8 +56,12 @@ int construct(string index_dir) {
 
 int main(int argc, char** argv) {
     if (argc != 2) {
-        cerr << "Usage: " << argv[0] << " [directory to write index]" << endl;
+        cerr << "Usage: " << argv[0] << " [directory to write index] | --sampling" << endl;
         return 1;
+    }
+    if (string(argv[1]) == "--sampling") {  // for indexing.py's manifest.json
+        cout << "{\"sa_dens\": " << FM_SA_DENS << ", \"isa_dens\": " << FM_ISA_DENS << "}" << endl;
+        return 0;
     }
 
     string index_directory = argv[1];
