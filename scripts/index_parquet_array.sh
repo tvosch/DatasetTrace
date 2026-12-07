@@ -7,6 +7,7 @@
 #SBATCH --array=0-19%8
 #SBATCH --constraint=scratch-node # get local disk if possible
 
+# Prefer scripts/submit_index.sh, which plans once and runs this per shard.
 # Save to local disk if possible
 # Aim to have 1 shard max ~50 GB corpus (rule of thumb: corpus ≈ 5× compressed file size).
 #
@@ -36,9 +37,8 @@ python -m indexing.indexing \
     --mem 300 \
     --cpus 64
 
-# copy only the two final files — everything else can be discarded
-rsync $LOCAL/index/data.fm9 $LOCAL/index/meta.fm9 $OUTPUT_DIR/
-
-
-
-
+# copy what the query engine needs: both FM-indexes, both offset tables, manifest
+SHARD_ID_PADDED=$(printf "%02d" ${SLURM_ARRAY_TASK_ID})
+for f in data.fm9 data_offset meta.fm9 meta_offset manifest.json; do
+    cp $LOCAL/index/$SHARD_ID_PADDED/$f $OUTPUT_DIR/
+done
