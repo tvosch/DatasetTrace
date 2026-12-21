@@ -753,6 +753,151 @@ absent queries need every shard anyway, now in two rounds. Kept as an
 option for deployments with hundreds of shards, where the per-shard part of
 a short query adds up; not used by the API.
 
+### Shard-count scaling and a multilingual pilot (2026-12-09 to 2026-12-16)
+
+**Benchmark of a 10x Dutch index** (`serve_bench.sh`, new `COPIES=N`: N
+copies of each shard on the NVMe, each its own file so they share no page
+cache; later copies come from the first local copy). 10 copies of
+`baby-hplt3-nld-release` = 10 shards, 1.41 TB text, 415 GB `data.fm9`
+(jobs 30431976 lowmem 24 GB, 30431977 whole node). Queries come from the
+release itself (`logs/serve_bench/queries_nld_release.json`); the older
+`queries.json` was cut from the unmasked source, so only ~1/3 of its
+"present" queries exist in the masked release.
+
+| | lowmem p50 | whole node p50 |
+|---|---|---|
+| search, 1 user, w2 / b64 / b256 / b1024 | 201 / 205 / 326 / 791 ms | 344 (cold) / 151 / 145 / 207 ms |
+| search b64, 16 users | 1.6 s, 8.9 q/s | 0.56 s, 28 q/s |
+| search b64, 64 users | 8.8 s, 7.6 q/s | 1.7 s, 29 q/s |
+| count b64, 64 users, 1 / 5 / 10 shards | 858 / 193 / 74 q/s | 6182 / 875 / 427 q/s |
+
+Every query runs a backward search in every shard, so throughput falls as
+~1/shards while single-user latency stays roughly flat (shards are searched
+in parallel). For flag (hundreds of shards) this means few, big shards and
+many serving nodes. `serve_bench.py` passes `early_stop` only when used
+(engines without it failed on the keyword).
+
+**Pilot shards** (baby release, `fetch_release.sh`, all md5 checked; fat_genoa,
+192 CPUs, `MEM=1300`), symlinked together as `indexes/baby-mix7`:
+
+| index | text | index files | docs | build |
+|---|---|---|---|---|
+| hplt3 nld (from 12-06) | 140.9 GB | 52.1 GB | 33.9 M | 1 h 43 |
+| dclm `03_1` (`--meta_keys id url`) | 99.5 GB | 34.8 GB | 17.5 M | 36 min |
+| starcoder `0002` | 212.6 GB | 69.3 GB | 56.6 M | 3 h 00 |
+| hplt3 ell, 2 shards | 78.3 + 113.1 GB | 51.0 GB | 25.6 M | 1 h 11, 2 h 13 |
+| hplt3 ukr, 2 shards | 64.2 + 97.3 GB | 43.8 GB | 23.4 M | 49 min, 2 h 56 |
+| **7 shards** | **806 GB** | **251 GB** | | |
+
+The 212.6 GB starcoder shard peaked at 1410 GB MaxRSS (mmapped pages
+included), so ~200 GB of text is the practical shard maximum on Snellius.
+`logs/serve_bench/queries_mix.json` draws queries from all five sources.
+
+**Benchmark of the 9-shard pilot** (`indexes/baby-mix9`: the 7 shards above
+plus Nemotron-CC medium `shard_0014` (85.8 GB text, 21.9 M docs, 36 min) and
+FinePDFs `spa_Latn` (54.9 GB, 1.8 M docs, 21 min), ~947 GB of text, 254 GB
+`data.fm9` + `data_offset`; queries from all 7 source files,
+`logs/serve_bench/queries_mix9.json`; engine from the repo; native runtime).
+Jobs 30575256 (64 CPUs, 12 GB limit) and 30575257 (whole node; the index
+fits in its page cache). p50 ms and queries/s:
+
+| | 12 GB limit | whole node | 10x Dutch, 24 GB limit |
+|---|---|---|---|
+| search, 1 user: w2 / b64 / b256 / b1024 | 231 / 192 / 248 / 537 ms | 33 / 5 / 5 / 8 ms | 201 / 205 / 326 / 791 ms |
+| search b64, 16 users | 257 ms, 56 q/s | 8 ms, 889 q/s | 1.6 s, 8.9 q/s |
+| search b64, 64 users | 792 ms, 70 q/s | 11 ms, 989 q/s | 8.8 s, 7.6 q/s |
+| search b1024, 64 users | 950 ms, 39 q/s | 19 ms, 878 q/s | 26 s, 2.4 q/s |
+| count b64, 64 users, 1 / 5 / 9 shards | 1607 / 313 / 479 q/s | 6661 / 3353 / 2088 q/s | (1/5/10) 858 / 193 / 74 q/s |
+
+All present queries matched; no neg64 query did. Under the same kind of
+memory limit the pilot serves ~9x the searches per second of 10x Dutch:
+there every query matched in all 10 identical copies, here a passage
+usually lives in one shard, and absent shards cost only a short backward
+search. The 10x Dutch "whole node" run was not fully cached (415 GB of
+index on a 377 GB node), so its RAM figures are partly disk-bound. The
+12 GB scaling numbers are not monotonic (5 shards slower than 9): the match
+rate changes with the shard subset (17 / 80 / 150 of 150 queries found), so
+read them as noise around ~1/shards.
+
+**Fixed: NUL bytes in documents.** Byte 0 terminates the index text and may
+occur once (sdsl asserts `1 == m_C[0]`); source code contains NUL characters,
+and the first starcoder build failed after 2 h 55 min. `_parse_record` now
+drops `\x00` from the text.
+
+**Added**
+- `INDEXING_PY=path` for `submit_index.sh` / `index_array.sh`: run another
+  `indexing.py` than the container's (fixes without rebuilding the image).
+- `scripts/lumi/rclone_copy.sh SRC [DEST]`: copy any file or directory to
+  LUMI-O (`lumi-465002530-private:oellm-index-thomas/DEST` by default) with
+  `rclone copy -L` (8 files at once, 128 MB parts, 8 parts at once), then
+  `rclone check --one-way` (size + md5). Run it with `bash`: it submits
+  itself to `rome` with `ACCOUNT`, `PARTITION`, `TIME`, `CPUS`, `REMOTE`,
+  `BUCKET` from the environment. Rome nodes reach LUMI-O directly.
+  baby-mix9 (45 files / 297 GB) to
+  `oellm-index-thomas/baby-test-300gb/baby-mix9`: job 30654225 took 6 min
+  (~835 MB/s), md5 check 2 min, 0 differences. A first run to project
+  462001516 (job 30644026, since removed) took 7.5 min (~660 MB/s) and
+  2.5 min to check. To serve on LUMI, copy it from LUMI-O to `/flash`
+  (the engine mmaps the files).
+
+**Running without Apptainer.** Since kernel 5.14.0-687.75.1 (2026-12-14)
+Snellius sets `user.max_user_namespaces = 0`, so Apptainer 1.6 (no setuid
+starter installed) and rootless podman cannot start containers.
+- `scripts/make_native_rootfs.sh [SIF] [DEST]`: unpacks the SIF's squashfs
+  (`apptainer sif dump` + `unsquashfs`, neither needs namespaces) and patches
+  `python3.12`, `rust_indexing`, `cpp_indexing(_seq)` and `sa_repair` with
+  `patchelf` to use the container's own loader and libraries (glibc 2.39 vs
+  the host's 2.34). They then run directly on the host.
+- `scripts/lib/igm_exec.sh`: `igm_exec CMD...` runs a container command with
+  `IGM_RUNTIME=apptainer|native|proot|auto` (auto: native when user
+  namespaces are off); `IGM_BIND_PY` replaces `indexing.py`. Native mode
+  drops `LD_PRELOAD` (XALT) and `LD_LIBRARY_PATH`. proot runs the unpatched
+  rest of the image (e.g. the compiler) by syscall tracing.
+- `submit_index.sh`, `index_array.sh` and `serve_bench.sh` use it;
+  `serve_bench.sh` compiles the engine (`ENGINE_BUILD=1`) under proot when
+  the runtime is native. Other job scripts still call `apptainer` directly.
+- Check: a native rebuild of `baby-hplt3-ukr-release/00` (job 30563776,
+  same plan and arguments) gave byte-identical `data.fm9`, `data_offset`,
+  `meta.fm9` and `meta_offset`, in 48 min 23 s against 49 min under
+  Apptainer (prepare 370 vs 373 s, SA+BWT 2216 vs 2212 s, sa_repair 1383 vs
+  1318 s, FM index 166 vs 180 s). 1 GB of zstd decompression in Python took
+  2.5-2.6 s native and 2.6-2.8 s under proot.
+- `baby-finepdfs-spa` (native, `--meta_keys id url dump language`):
+  1,794,681 documents, `data.fm9` 16.5 GB, `meta.fm9` 0.14 GB; 21.5 min.
+
+### Where to serve from: first-time query latency per storage type (2026-12-18)
+
+One `count` query, one user, baby-mix9 shard 00 (HPLT 3.0 Dutch, 44 GB
+`data.fm9`), real engine (mmap mode). "First time" = query never asked on
+that machine (or, for LUMI-O, never asked against LUMI-O). Ranges over 6
+queries per type (3 for LUMI-O rows), median in brackets.
+
+| Index read from | Common phrase (130k-434k hits) | Rare phrase (0-13 hits) | Repeated (local RAM) |
+|---|---|---|---|
+| Snellius local NVMe | 0.02-0.05 s (0.05) | 0.03-0.04 s (0.04) | 0.0002 s |
+| LUMI Lustre /flash | 0.13-0.32 s (0.28) | 0.17-0.30 s (0.23) | 0.0004 s |
+| LUMI Lustre /scratch | 1.5-5.0 s (3.7) | 2.2-3.3 s (3.2) | 0.0005 s |
+| LUMI -> LUMI-O | 12.6-15.8 s (14.5) | 12.7-13.4 s (13.3) | 0.0005 s |
+| Snellius GPFS | 12.6-25.2 s (23) | 13.0-27.2 s (17) | 0.0003 s |
+| Snellius -> LUMI-O | 35-80 s (78) | 46-69 s (65) | 0.0003 s |
+
+- Snellius: rome compute node, `--mem=16G`, NVMe copy with `dd
+  iflag=direct oflag=direct` (jobs 30726915, 30728139). LUMI: login nodes
+  uan02/uan04, files copied from another login node so not in page cache.
+- LUMI-O is read through `rclone mount2 --vfs-cache-mode off --buffer-size 0
+  --vfs-read-chunk-size 128k`. LUMI blocks FUSE for users (`fusermount3`
+  not setuid, no user namespaces), but `singularity exec --fusemount
+  "host:rclone mount2 ... /lumio"` works: singularity mounts and hands
+  rclone `/dev/fd/3`; a wrapper drops the `-f` it adds. A query makes ~500-
+  1100 dependent 128 KB range GETs; LUMI-O's own cache helps only 10-25 %.
+- Hit count barely matters for `count` (cost follows query length); rare
+  queries can stop early. Queries sharing an ending with an earlier one are
+  faster (backward search starts at the end).
+- Earlier "~0.2 s on GPFS" was a warm p50 from serve_bench after thousands
+  of queries, not a cold first query.
+- Conclusion: serve from local NVMe or LUMI /flash; use LUMI-O only to store
+  and move indexes (297 GB Snellius -> LUMI-O in 6-7.5 min).
+
 ### Not changed yet
 - `--cpus` stays 64 on exclusive 192-core genoa nodes; try 192 on a later
   run.

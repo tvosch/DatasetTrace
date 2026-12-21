@@ -100,6 +100,10 @@ def _parse_record(
     """Parse one JSON record into a (data, meta) binary pair."""
     record = _loads(line)
     text = record.pop(spec.text_key)
+    # Byte 0 ends the index text and may occur only once (sdsl asserts it),
+    # so NUL characters inside documents (e.g. in source code) are dropped.
+    if "\x00" in text:
+        text = text.replace("\x00", "")
     data = spec.doc_sep + text.encode("utf-8")
     meta = (
         json.dumps(

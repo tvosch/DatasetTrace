@@ -33,6 +33,12 @@
 # ENGINE_BUILD=1: compile the query engine from this repo's
 # infini-gram-mini/engine (in the container, same flags as its own build)
 # and benchmark that one instead of the container's.
+# IGM_RUNTIME (default auto): how to run the container, see
+# scripts/lib/igm_exec.sh. With native, the engine compile runs under proot.
+# COPIES=N (default 1): put N copies of every shard on the NVMe, numbered
+# 00, 01, ... (pass it with sbatch --export=ALL,COPIES=N). Each copy is its own
+# file, so copies share no page cache: 10 copies of a 49 GB shard behave like a
+# 490 GB index for I/O, though every query matches in every copy.
 # Results: logs/serve_bench/.
 set -euo pipefail
 
@@ -40,6 +46,8 @@ MODE=${1:?usage: serve_bench.sh ram|lowmem [SRC] [PROCS] [SCALING]}
 SRC=${2:-/scratch-shared/$USER/indexes/hplt3-nld-v2}
 SIF=${SIF:-/projects/0/hpmlprjs/$USER/containers/infini_gram_mini.sif}
 REPO=${REPO:-$SLURM_SUBMIT_DIR}
+# shellcheck source=../lib/igm_exec.sh
+source "$REPO/scripts/lib/igm_exec.sh"
 QUERIES=${QUERIES:-$REPO/logs/serve_bench/queries.json}
 PROCS=${3:-1}
 SCALING=${4:-1,5,20}
@@ -49,7 +57,7 @@ RES="$REPO/logs/serve_bench"
 LOCAL="$TMPDIR/idx"
 mkdir -p "$RES" "$LOCAL"
 
-echo "mode $MODE on $(hostname), cpus $(nproc), src $SRC, procs '$PROCS', scaling $SCALING"
+echo "mode $MODE on $(hostname), runtime $(igm_runtime), cpus $(nproc), src $SRC, copies ${COPIES:-1}, procs '$PROCS', scaling $SCALING"
 # The limit sits on the job's cgroup, a parent of this step's; print the chain.
 cg=$(sed -n 's/^0:://p' /proc/self/cgroup)
 while [ -n "$cg" ] && [ "$cg" != / ]; do
@@ -58,24 +66,34 @@ while [ -n "$cg" ] && [ "$cg" != / ]; do
 done
 df -h "$TMPDIR"
 
+COPIES=${COPIES:-1}
 t0=$(date +%s)
+n=0
 for d in "$SRC"/[0-9][0-9]; do
-    s=$(basename "$d")
-    mkdir -p "$LOCAL/$s"
-    for f in data.fm9 data_offset; do
-        if [ "$MODE" = lowmem ]; then
-            dd if="$d/$f" of="$LOCAL/$s/$f" bs=64M oflag=direct status=none
-        else
-            cp "$d/$f" "$LOCAL/$s/$f"
-        fi
+    first=
+    for ((c = 0; c < COPIES; c++)); do
+        s=$(printf "%02d" "$n"); n=$((n + 1))
+        mkdir -p "$LOCAL/$s"
+        # Later copies come from the first local copy, not from GPFS.
+        from=${first:-$d}
+        for f in data.fm9 data_offset; do
+            if [ "$MODE" = lowmem ]; then
+                dd if="$from/$f" of="$LOCAL/$s/$f" bs=64M iflag=direct oflag=direct status=none
+            else
+                cp "$from/$f" "$LOCAL/$s/$f"
+            fi
+        done
+        first=${first:-$LOCAL/$s}
     done
 done
-echo "copied $(du -sh "$LOCAL" | cut -f1) in $(( $(date +%s) - t0 )) s"
+echo "copied $(du -sh "$LOCAL" | cut -f1) ($n shards, $COPIES copies each) in $(( $(date +%s) - t0 )) s"
 
 if [ -n "${ENGINE_BUILD:-}" ]; then
     mkdir -p "$TMPDIR/igm"
     cp -r "$REPO/infini-gram-mini/engine" "$TMPDIR/igm/"
-    apptainer exec --bind /gpfs --bind "$TMPDIR" "$SIF" bash -c "cd '$TMPDIR/igm/engine' &&
+    # The compiler is not patched for the native runtime: use proot there.
+    rt=$(igm_runtime); [ "$rt" = native ] && rt=proot
+    IGM_RUNTIME=$rt igm_exec bash -c "cd '$TMPDIR/igm/engine' &&
         c++ -std=c++17 -O3 -shared -fPIC \$(python3.12 -m pybind11 --includes) src/cpp_engine.cpp \
             -o src/cpp_engine\$(python3.12-config --extension-suffix) \
             -I/infini-gram-mini/third_party/sdsl/include -L/infini-gram-mini/third_party/sdsl/lib \
@@ -88,9 +106,9 @@ free -g
 vmstat -t 10 > "$RES/vmstat_${MODE}_$SLURM_JOB_ID.txt" &
 VM=$!
 for P in $PROCS; do
-    apptainer exec --bind /gpfs --bind "$TMPDIR" ${ENGINE_ROOT:+--env ENGINE_ROOT="$ENGINE_ROOT"} "$SIF" \
-        python3 "$REPO/scripts/bench/serve_bench.py" "$LOCAL" "$QUERIES" \
-            "$RES/results_${MODE}_$SLURM_JOB_ID.jsonl" --label "${MODE}_$(basename "$SRC")_p$P" \
+    IGM_ENV=(${ENGINE_ROOT:+ENGINE_ROOT="$ENGINE_ROOT"})
+    igm_exec python3 "$REPO/scripts/bench/serve_bench.py" "$LOCAL" "$QUERIES" \
+            "$RES/results_${MODE}_$SLURM_JOB_ID.jsonl" --label "${MODE}_$(basename "$SRC")_x${COPIES}_p$P" \
             --scaling "$SCALING" --procs "$P" "$@"
 done
 kill "$VM"

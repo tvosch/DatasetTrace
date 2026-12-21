@@ -12,7 +12,8 @@
 #
 # Do not sbatch this directly: use scripts/submit_index.sh, which sets
 #   SIF DATA_DIR OUT_DIR NUM_SHARDS   (required)
-#   CPUS (default 64)  MEM in GiB (default 300)  EXTRA_ARGS (optional)
+#   CPUS (default 64)  MEM in GiB (default 300)  EXTRA_ARGS INDEXING_PY (optional)
+#   REPO IGM_RUNTIME IGM_NATIVE (how to run the container: scripts/lib/igm_exec.sh)
 set -euo pipefail
 
 # Settings come from the job.env file submit_index.sh writes (argument 1).
@@ -43,10 +44,17 @@ mkdir -p "$LOCAL"
 df -h "$TMPDIR"
 free -g
 
-# /projects and /scratch-shared are symlinks into /gpfs, so bind /gpfs.
+# shellcheck source=lib/igm_exec.sh
+source "${REPO:?set REPO}/scripts/lib/igm_exec.sh"
+echo "runtime $(igm_runtime)"
+# INDEXING_PY (optional): an indexing.py to run instead of the container's
+# (fixes without rebuilding the container).
+export IGM_BIND_PY=${INDEXING_PY:-}
+[ -n "$IGM_BIND_PY" ] && echo "indexing.py from $IGM_BIND_PY"
+
+# /projects and /scratch-shared are symlinks into /gpfs, which is bound.
 # shellcheck disable=SC2086  # EXTRA_ARGS is intentionally word-split
-apptainer exec --bind /gpfs --bind "$TMPDIR" "$SIF" \
-    python3 -m indexing.indexing \
+igm_exec python3 -m indexing.indexing \
         --data_dir "$DATA_DIR" \
         --save_dir "$LOCAL" \
         --plan_file "$OUT_DIR/shards.json" \

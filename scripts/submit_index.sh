@@ -16,6 +16,11 @@
 #   PARTITION TIME  for the array tasks (defaults genoa, 06:00:00). Big shards
 #                need fat_genoa (1.4 TiB RAM): e.g. PARTITION=fat_genoa
 #                TIME=24:00:00 CPUS=192 MEM=1300 for ~160 GB of text per shard.
+#   INDEXING_PY  an indexing.py to bind over the container's (e.g. this repo's
+#                infini-gram-mini/indexing/indexing.py, for fixes not yet in the SIF)
+#   IGM_RUNTIME  apptainer | native | proot | auto (default auto: native when
+#                Apptainer cannot run); IGM_NATIVE the tree for native/proot.
+#                See scripts/lib/igm_exec.sh and scripts/make_native_rootfs.sh.
 #   DRY=1        print the sbatch commands instead of submitting
 #
 # Runs one dry run on the login node (file sizes only, under a second).
@@ -42,12 +47,17 @@ MAX_PARALLEL=${MAX_PARALLEL:-8}
 PARTITION=${PARTITION:-genoa}
 TIME=${TIME:-06:00:00}
 
-[ -f "$SIF" ] || { echo "Container not found: $SIF (build it with scripts/build_apptainer.sh)"; exit 1; }
+# shellcheck source=lib/igm_exec.sh
+source "$REPO/scripts/lib/igm_exec.sh"
+RUNTIME=$(igm_runtime)
+if [ "$RUNTIME" = apptainer ]; then
+    [ -f "$SIF" ] || { echo "Container not found: $SIF (build it with scripts/build_apptainer.sh)"; exit 1; }
+fi
 [ -d "$DATA_DIR" ] || { echo "Not a directory: $DATA_DIR"; exit 1; }
 
-N=$(apptainer exec --bind /gpfs "$SIF" python3 -m indexing.indexing \
+N=$(IGM_BIND_PY=${INDEXING_PY:-} igm_exec python3 -m indexing.indexing \
         --data_dir "$DATA_DIR" --num_shards "$NUM_SHARDS" --dry_run 2>/dev/null)
-echo "$NAME: $N shard(s) from $DATA_DIR -> $OUT_DIR"
+echo "$NAME: $N shard(s) from $DATA_DIR -> $OUT_DIR (runtime $RUNTIME)"
 echo "  indexing args: ${EXTRA_ARGS:-<none>}"
 
 # Settings for the array tasks go in a file next to the output; each task
@@ -62,6 +72,10 @@ write_env() {
         printf 'CPUS=%q\n' "$CPUS"
         printf 'MEM=%q\n' "$MEM"
         printf 'EXTRA_ARGS=%q\n' "$EXTRA_ARGS"
+        printf 'INDEXING_PY=%q\n' "${INDEXING_PY:-}"
+        printf 'REPO=%q\n' "$REPO"
+        printf 'IGM_RUNTIME=%q\n' "${IGM_RUNTIME:-auto}"
+        printf 'IGM_NATIVE=%q\n' "$IGM_NATIVE"
     } > "$ENV_FILE"
 }
 
@@ -69,7 +83,8 @@ PLAN_CMD=(sbatch --parsable
     --job-name="plan-$NAME" --partition=genoa
     --cpus-per-task=24 --mem=40G --time=01:00:00
     --output="$REPO/logs/%x-%j.out"
-    --wrap="apptainer exec --bind /gpfs $SIF python3 -m indexing.indexing \
+    --wrap="source $ENV_FILE && source $REPO/scripts/lib/igm_exec.sh && \
+IGM_BIND_PY=\$INDEXING_PY igm_exec python3 -m indexing.indexing \
 --data_dir $DATA_DIR --num_shards $NUM_SHARDS --plan_file $OUT_DIR/shards.json \
 --plan_only --cpus 24")
 ARRAY_CMD=(sbatch --parsable
