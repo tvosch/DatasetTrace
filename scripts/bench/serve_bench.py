@@ -54,7 +54,9 @@ def timed(eng, op, queries, conc, deadline, split=False, early=False):
         if op == "count":
             n = eng.count(q, split=split)["count"]
         else:
-            n = len(eng.search(q, max_results=10, max_ctx_len=200, split=split, early_stop=early))
+            # Pass early_stop only when used: engines built before it lack it.
+            kw = {"early_stop": True} if early else {}
+            n = len(eng.search(q, max_results=10, max_ctx_len=200, split=split, **kw))
         return time.perf_counter() - t, n
 
     with ThreadPoolExecutor(max(1, conc)) as ex:
