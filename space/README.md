@@ -1,0 +1,41 @@
+# Hugging Face Space (public front end)
+
+The Space is only the web page. Every query goes to our backend
+(`deploy/research-cloud/`) over HTTPS with a secret token; the index never
+leaves the backend. `app.py` in the Space is [api/ui.py](../api/ui.py) as is.
+
+## Create it (once)
+
+1. On huggingface.co: **New Space**, SDK **Gradio**, hardware **CPU basic**
+   (free), visibility as you like. The page is public only if the Space is.
+2. **Settings → Variables and secrets**:
+   - secret `API_TOKEN`: the same value as `API_TOKEN` in the backend's `.env`
+   - secret `API_URL`: the backend's HTTPS address, e.g.
+     `https://<hostname>` (Caddy) or `https://<random>.trycloudflare.com`
+     (tunnel). A secret, not a variable, so the address is not shown on the
+     Space page.
+   - optional variables: `RATE_PER_MIN` (20), `CONCURRENCY` (4),
+     `QUEUE_SIZE` (32), `MAX_RESULTS` (20), `MAX_CTX_LEN` (1000), `UI_NOTE`
+3. Fill and push it:
+
+   ```bash
+   git clone https://huggingface.co/spaces/ORG/NAME ~/space   # HF token as password
+   bash space/build.sh ~/space
+   cd ~/space && git add -A && git commit -m "infini-gram-mini UI" && git push
+   ```
+
+The Space builds in a minute or two. Free Spaces sleep after a while without
+visitors; the first visitor then waits for it to start.
+
+## What protects what
+
+- **Space**: at most `RATE_PER_MIN` queries per minute per visitor IP, at most
+  `CONCURRENCY` queries to the backend at once and `QUEUE_SIZE` waiting;
+  Gradio's own programmatic API is closed (`api_open=False`) where the Gradio
+  version supports it.
+- **Backend**: refuses requests without the token (401), caps query length,
+  results and context, runs at most `MAX_CONCURRENT` queries at once (503
+  when busy), and never returns internal error text. It logs query type,
+  length and latency, not the query text.
+- Changing the token: new value in the backend `.env` (`docker compose up -d
+  api`) and in the Space secret (the Space restarts).

@@ -1,5 +1,10 @@
 # Serving VM (proof of concept)
 
+> Superseded for the public prototype by
+> [deploy/research-cloud/README.md](../../deploy/research-cloud/README.md)
+> (API with token and limits, HTTPS, Hugging Face Space). The steps below
+> start the older setup without them: keep its port closed to the public.
+
 Ubuntu 24.04 on SURF HPC Cloud, 16 cores / 64 GB RAM, one 100 GB volume.
 The index (~40-45 GB for the Dutch HPLT 3.0 release) lives on the volume and is
 served from the page cache once warm, so the volume's speed only matters for

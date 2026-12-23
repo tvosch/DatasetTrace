@@ -898,6 +898,50 @@ queries per type (3 for LUMI-O rows), median in brackets.
 - Conclusion: serve from local NVMe or LUMI /flash; use LUMI-O only to store
   and move indexes (297 GB Snellius -> LUMI-O in 6-7.5 min).
 
+### Prototype deployment: Research Cloud backend + Hugging Face Space (2026-12-23)
+
+Branch `deploy/research-cloud-v0`. A Hugging Face Space serves the public
+page; the backend with the index runs on a SURF Research Cloud VM until the
+cPouta NVMe VM is ready. Hand-over: `deploy/research-cloud/README.md`.
+
+**API server (`api/api_server.py`), safe to expose behind HTTPS**
+- `API_TOKEN`: `/query` and `/indexes` need `Authorization: Bearer <token>`
+  (constant-time compare); `/health` stays open and no longer lists indexes.
+- Limits from the environment: query length (`MAX_QUERY_BYTES`, 1000),
+  `max_results` (`MAX_RESULTS`, 20) and `max_ctx_len` (`MAX_CTX_LEN`, 1000)
+  are clamped; at most `MAX_CONCURRENT` (4) queries run at once, others wait
+  up to `QUEUE_WAIT` (30 s), then 503. Request body at most 64 KB.
+- Only the fields each query type uses are passed to the engine (before,
+  every extra JSON field became a keyword argument); they must be
+  non-negative integers. Unknown fields are ignored.
+- 500 replies no longer contain the exception text. Each query is logged
+  with type, byte length and latency, not the text.
+- `create_app_from_config` (gunicorn) sets up logging and exits when no
+  index loads. `gunicorn` added to the Docker image.
+
+**UI (`api/ui.py`) doubles as the Space's `app.py`**
+- `API_URL`, `API_TOKEN` and limits from the environment (Space secrets);
+  the token goes in the `Authorization` header.
+- Per-IP limit (`RATE_PER_MIN`, 20; IP from `X-Forwarded-For`), Gradio queue
+  (`CONCURRENCY` 4, `QUEUE_SIZE` 32), Gradio's API closed where supported,
+  sliders capped at the backend limits, index list refreshed on page load
+  (the backend may start after the UI), `UI_NOTE` text under the title.
+
+**Added**
+- `deploy/research-cloud/`: `compose.yml` (API under gunicorn on
+  127.0.0.1:5000, index mounted read-only; profiles `caddy` for HTTPS on
+  80/443, `tunnel` for a Cloudflare quick tunnel, `ui` for a local test
+  page), `Caddyfile`, `api_config.json` (`baby-mix9`), `env.example`,
+  `smoke_test.py` (standard library only: health, 401 without token, six
+  counts in five languages and code timed first and repeated, one search).
+- `space/`: `build.sh` fills a Space checkout (`app.py` = `api/ui.py`),
+  `card.md` (Space README), `requirements.txt`, `README.md` (setup).
+- `scripts/vm/disk_bench.sh DIR...`: fio random-read latency (4 KiB, direct
+  I/O, depth 1 and 32) on any directory, without formatting or mounting.
+  `setup_vm.sh` uses it, keeps an existing Docker (docker.io conflicts
+  with docker-ce) and stops if the disk is mounted elsewhere than the
+  given mountpoint.
+
 ### Not changed yet
 - `--cpus` stays 64 on exclusive 192-core genoa nodes; try 192 on a later
   run.

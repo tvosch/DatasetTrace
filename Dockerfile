@@ -65,6 +65,7 @@ RUN set -e && \
         zstandard \
         orjson \
         flask \
+        gunicorn \
         gradio \
         requests && \
     \

@@ -1,0 +1,18 @@
+---
+title: OpenEuroLLM data search (prototype)
+emoji: 🔎
+colorFrom: blue
+colorTo: indigo
+sdk: gradio
+sdk_version: 6.34.0
+app_file: app.py
+pinned: false
+short_description: Exact-match search over OpenEuroLLM training data
+---
+
+Prototype of an exact-match search over part of the OpenEuroLLM training
+data (a sample of the PII-masked baby release): type a piece of text and see
+how often, and where, it occurs verbatim. Built on infini-gram-mini
+(FM-index).
+
+Queries are sent to our server, which does not store query text.

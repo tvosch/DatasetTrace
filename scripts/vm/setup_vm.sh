@@ -22,12 +22,24 @@ MNT=${2:-/data}
 [ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
 [ -b "$DEV" ] || { echo "not a block device: $DEV"; lsblk; exit 1; }
 if findmnt -n -S "$DEV" >/dev/null || [ "$DEV" = "$(findmnt -n -o SOURCE /)" ]; then
-    echo "$DEV is already mounted ($(findmnt -n -o TARGET -S "$DEV")); not touching it"
+    at=$(findmnt -n -o TARGET -S "$DEV" | head -1)
+    echo "$DEV is already mounted ($at); not touching it"
+    # Index goes on that disk: MOUNTPOINT must be where it is mounted.
+    [ "$at" = "$MNT" ] || { echo "pass its mountpoint: setup_vm.sh $DEV $at"; exit 1; }
 fi
 
 echo "== 1. packages"
 apt-get update -y
-apt-get install -y --no-install-recommends docker.io docker-compose-v2 fio rsync git ca-certificates
+apt-get install -y --no-install-recommends fio rsync git ca-certificates
+# Keep an existing Docker (e.g. docker-ce from a Research Cloud image):
+# docker.io would conflict with it.
+if command -v docker > /dev/null; then
+    echo "docker already installed: $(docker --version)"
+    docker compose version > /dev/null 2>&1 || apt-get install -y docker-compose-v2 ||
+        echo "WARNING: no 'docker compose' plugin; install it for your Docker"
+else
+    apt-get install -y --no-install-recommends docker.io docker-compose-v2
+fi
 systemctl enable --now docker
 [ -n "${SUDO_USER:-}" ] && usermod -aG docker "$SUDO_USER" && echo "added $SUDO_USER to group docker (log in again)"
 
@@ -48,25 +60,5 @@ mkdir -p "$MNT/index"
 [ -n "${SUDO_USER:-}" ] && chown "$SUDO_USER": "$MNT/index"
 df -h "$MNT" /
 
-echo "== 3. random-read latency (direct I/O, 4 KiB; 30 s each)"
-lat() {  # dir label depth
-    local f="$1/fio-test.bin"
-    fio --name=rr --filename="$f" --size=8G --rw=randread --bs=4k --direct=1 \
-        --ioengine=libaio --iodepth="$3" --time_based --runtime=30 --group_reporting \
-        --output-format=json > /tmp/fio.json 2>/dev/null
-    python3 - "$2" "$3" <<'PY'
-import json, sys
-j = json.load(open("/tmp/fio.json"))["jobs"][0]["read"]
-p = j["clat_ns"]["percentile"]
-print(f"  {sys.argv[1]:<12} depth {sys.argv[2]:>2}: {j['iops']:>9.0f} IOPS, "
-      f"latency p50 {p['50.000000']/1e3:7.0f} us, p99 {p['99.000000']/1e3:7.0f} us")
-PY
-}
-for d in 1 32; do lat "$MNT" volume $d; done
-for d in 1 32; do lat /var/tmp rootdisk $d; done
-rm -f "$MNT/fio-test.bin" /var/tmp/fio-test.bin
-cat <<EOF
-For comparison, Snellius node-local NVMe: ~80-100 us at depth 1. One count
-query takes very roughly (query bytes x 10) dependent reads that miss RAM.
-Free RAM for the page cache: $(free -g | awk '/Mem:/ {print $2}') GB total.
-EOF
+echo "== 3. random-read latency"
+bash "$(dirname "$0")/disk_bench.sh" "$MNT" /var/tmp

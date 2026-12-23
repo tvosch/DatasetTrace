@@ -1,0 +1,9 @@
+# HTTPS in front of the API. Caddy gets a Let's Encrypt certificate for
+# DOMAIN by itself; ports 80 and 443 must be free and open to the internet.
+{$DOMAIN} {
+	request_body {
+		max_size 64KB
+	}
+	reverse_proxy api:5000
+	log
+}

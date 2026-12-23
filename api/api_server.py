@@ -13,7 +13,18 @@ Every query is a POST to /query (or / for backwards compatibility) with a JSON b
         # search:          "max_results" (int, default 10), "max_ctx_len" (int, default 200)
     }
 
-All responses include a "latency" field (milliseconds).
+All responses include a "latency" field (milliseconds). Other fields are
+ignored.
+
+Public deployment (environment variables, read at start):
+    API_TOKEN        if set, /query and /indexes need the header
+                     "Authorization: Bearer <API_TOKEN>" (401 otherwise).
+                     /health stays open.
+    MAX_QUERY_BYTES  longest query accepted (default 1000)
+    MAX_RESULTS      upper limit for search max_results (default 20)
+    MAX_CTX_LEN      upper limit for max_ctx_len, bytes (default 1000)
+    MAX_CONCURRENT   queries run at once; more wait up to QUEUE_WAIT
+                     seconds (default 4 and 30), then get 503
 
 Usage
 -----
@@ -23,9 +34,12 @@ Usage
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import logging
+import os
 import sys
+import threading
 import time
 from typing import Any
 
@@ -40,6 +54,39 @@ except ImportError:
     from engine.src.engine import InfiniGramMiniEngine
 
 log = logging.getLogger(__name__)
+
+# Limits for public use (see the module docstring).
+MAX_QUERY_BYTES = int(os.environ.get("MAX_QUERY_BYTES", 1000))
+MAX_RESULTS = int(os.environ.get("MAX_RESULTS", 20))
+MAX_CTX_LEN = int(os.environ.get("MAX_CTX_LEN", 1000))
+MAX_CONCURRENT = int(os.environ.get("MAX_CONCURRENT", 4))
+QUEUE_WAIT = float(os.environ.get("QUEUE_WAIT", 30))
+
+# Fields each query type accepts besides index/query_type/query, with the
+# upper limit of each (None: no limit beyond being a non-negative integer).
+_EXTRA_FIELDS: dict[str, dict[str, int | None]] = {
+    "count": {},
+    "find": {},
+    "get_doc_by_rank": {"s": None, "rank": None, "max_ctx_len": MAX_CTX_LEN},
+    "search": {"max_results": MAX_RESULTS, "max_ctx_len": MAX_CTX_LEN},
+}
+
+
+def _extra_args(query_type: str, data: dict) -> dict[str, int]:
+    """The integer arguments *query_type* accepts from *data*, clamped to the limits.
+
+    Unknown fields are dropped. Raises ValueError for a value that is not a
+    non-negative integer.
+    """
+    out: dict[str, int] = {}
+    for key, limit in _EXTRA_FIELDS.get(query_type, {}).items():
+        if key not in data:
+            continue
+        v = data[key]
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            raise ValueError(f"{key!r} must be a non-negative integer")
+        out[key] = min(v, limit) if limit is not None else v
+    return out
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -192,23 +239,39 @@ def create_app(processors: dict[str, Processor]) -> Flask:
         gunicorn "api_server:create_app_from_config('api_config.json')" -w 1 -b 0.0.0.0:5000
     """
     app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = 64 * 1024  # request body limit (bytes)
+    token = os.environ.get("API_TOKEN", "")
+    if not token:
+        log.warning("API_TOKEN is not set: anyone who can reach this port can query.")
+    slots = threading.BoundedSemaphore(MAX_CONCURRENT)
+
+    def _authorized() -> bool:
+        if not token:
+            return True
+        sent = request.headers.get("Authorization", "")
+        return hmac.compare_digest(sent.encode(), f"Bearer {token}".encode())
 
     # ------------------------------------------------------------------ health
     @app.get("/health")
     def health():
         """Liveness probe — returns 200 when the server is ready."""
-        return jsonify({"status": "ok", "indexes": list(processors)})
+        return jsonify({"status": "ok"})
 
     # ----------------------------------------------------------------- indexes
     @app.get("/indexes")
     def list_indexes():
         """Return the names of all loaded indexes."""
+        if not _authorized():
+            return jsonify({"error": "Unauthorized"}), 401
         return jsonify({"indexes": list(processors)})
 
     # ------------------------------------------------------------------- query
     def _handle_query():
-        data: dict = request.get_json(force=True, silent=True) or {}
-        log.debug("Request: %s", json.dumps(data))
+        if not _authorized():
+            return jsonify({"error": "Unauthorized"}), 401
+        data = request.get_json(force=True, silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "Body must be a JSON object."}), 400
 
         # Extract and validate required top-level fields.
         try:
@@ -217,27 +280,42 @@ def create_app(processors: dict[str, Processor]) -> Flask:
             query = data["query"]
         except KeyError as exc:
             return jsonify({"error": f"Missing required field: {exc}"}), 400
+        if not isinstance(query, str) or not query:
+            return jsonify({"error": "'query' must be a non-empty string."}), 400
+        if len(query.encode("utf-8", "surrogatepass")) > MAX_QUERY_BYTES:
+            return jsonify(
+                {"error": f"Query longer than {MAX_QUERY_BYTES} bytes."}
+            ), 400
 
-        processor = processors.get(index)
+        processor = processors.get(index) if isinstance(index, str) else None
         if processor is None:
             return jsonify(
                 {"error": f"Unknown index: {index!r}. Available: {list(processors)}."}
             ), 400
+        if query_type not in _EXTRA_FIELDS:
+            return jsonify(
+                {"error": f"Unknown query_type {query_type!r}. "
+                 f"Allowed: {sorted(_EXTRA_FIELDS)}."}
+            ), 400
+        try:
+            extra = _extra_args(query_type, data)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
 
-        # Pass remaining fields as kwargs to the query method.
-        extra = {
-            k: v for k, v in data.items() if k not in {"query_type", "index", "query"}
-        }
-
+        if not slots.acquire(timeout=QUEUE_WAIT):
+            return jsonify({"error": "Server busy, try again later."}), 503
         try:
             result = processor.dispatch(query_type, query, **extra)
-        except TypeError as exc:
-            # Wrong kwargs for the chosen query_type.
-            return jsonify({"error": f"Bad arguments for {query_type!r}: {exc}"}), 400
-        except Exception as exc:
-            log.exception("Unhandled error processing request")
-            return jsonify({"error": f"Internal server error: {exc}"}), 500
-
+        except Exception:
+            log.exception("Unhandled error processing %s request", query_type)
+            return jsonify({"error": "Internal server error."}), 500
+        finally:
+            slots.release()
+        log.info(
+            "%s %s %d bytes %.0f ms",
+            query_type, index, len(query.encode("utf-8", "surrogatepass")),
+            result.get("latency", 0),
+        )
         return jsonify(result), 200
 
     # Bind to both / (backwards compatibility) and /query.
@@ -249,7 +327,14 @@ def create_app(processors: dict[str, Processor]) -> Flask:
 
 def create_app_from_config(config_path: str) -> Flask:
     """Entry point for WSGI runners (e.g. Gunicorn)."""
+    logging.basicConfig(
+        level=os.environ.get("LOG_LEVEL", "INFO"),
+        format="%(asctime)s %(levelname)-8s %(name)s — %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%S",
+    )
     processors = load_processors(config_path)
+    if not processors:
+        raise SystemExit("No indexes loaded — check the config file.")
     return create_app(processors)
 
 

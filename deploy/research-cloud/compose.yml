@@ -1,0 +1,77 @@
+# infini-gram-mini backend for the prototype (see README.md in this folder).
+#
+#   docker compose build api                 # once per code change, ~10-15 min
+#   docker compose up -d api                 # the API, on 127.0.0.1:5000
+#   docker compose --profile caddy up -d     # + HTTPS on 80/443 (needs DOMAIN)
+#   docker compose --profile tunnel up -d    # or: + Cloudflare quick tunnel
+#   docker compose --profile ui up -d        # local test UI on 127.0.0.1:7860
+#
+# Settings come from .env (copy env.example).
+name: igm
+
+services:
+  api:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: infini-gram-mini:latest
+    env_file: .env
+    volumes:
+      - ${INDEX_DIR:?set INDEX_DIR in .env}:/index:ro
+      - ./api_config.json:/config/api_config.json:ro
+      - ../../api:/api:ro
+    entrypoint: ["gunicorn"]
+    command:
+      - --chdir=/api
+      - --workers=1
+      - --threads=8
+      - --timeout=300
+      - --bind=0.0.0.0:5000
+      - api_server:create_app_from_config('/config/api_config.json')
+    ports:
+      - "${API_BIND:-127.0.0.1}:${API_PORT:-5000}:5000"
+    restart: unless-stopped
+
+  caddy:
+    profiles: [caddy]
+    image: caddy:2
+    environment:
+      - DOMAIN=${DOMAIN:?set DOMAIN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on: [api]
+    restart: unless-stopped
+
+  # Public HTTPS address without opening ports: the VM connects out to
+  # Cloudflare. The address (https://<random>.trycloudflare.com) is in
+  # `docker compose logs tunnel` and changes at every restart: testing only.
+  tunnel:
+    profiles: [tunnel]
+    image: cloudflare/cloudflared:latest
+    command: ["tunnel", "--no-autoupdate", "--url", "http://api:5000"]
+    depends_on: [api]
+    restart: unless-stopped
+
+  # The same UI as the Hugging Face Space, to check it on the VM through an
+  # ssh tunnel (ssh -L 7860:127.0.0.1:7860 VM).
+  ui:
+    profiles: [ui]
+    image: infini-gram-mini:latest
+    env_file: .env
+    environment:
+      - API_URL=http://api:5000
+      - PYTHONUNBUFFERED=1
+    volumes:
+      - ../../api:/api:ro
+    entrypoint: ["python3", "/api/ui.py"]
+    ports:
+      - "127.0.0.1:7860:7860"
+    depends_on: [api]
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
