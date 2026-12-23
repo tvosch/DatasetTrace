@@ -80,7 +80,7 @@ The durable copy is on LUMI-O (project 465002530). The Snellius copy in
 
 Alternative without a LUMI-O key, while the Snellius copy still exists (run
 on Snellius; `-L` because `baby-mix9` there is symlinks):
-`rsync -aL --info=progress2 /scratch-shared/thomaso/indexes/baby-mix9/ USER@VM:/mnt/scratch/index/baby-mix9/`
+`rsync -aL --info=progress2 /scratch-shared/$USER/indexes/baby-mix9/ USER@VM:/mnt/scratch/index/baby-mix9/`
 
 ## 3. Start the API
 
