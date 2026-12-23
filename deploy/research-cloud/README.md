@@ -6,7 +6,7 @@ cPouta VM with local NVMe, and only the Space's `API_URL` changes then.
 
 ```
 browser ──▶ HF Space (space/, = api/ui.py) ──HTTPS + token──▶ this VM
-            Caddy (HTTPS) or Cloudflare tunnel ──▶ api (gunicorn + api_server.py)
+            Caddy (HTTPS) ──▶ api (gunicorn + api_server.py)
             ──▶ index baby-mix9 on /mnt/scratch (read-only, mmapped)
 ```
 
@@ -48,35 +48,16 @@ runs the same measurement.
 The durable copy is on LUMI-O (project 465002530). The Snellius copy in
 `/scratch-shared` may be purged any day.
 
-1. Make an access key for project 465002530 at https://auth.lumidata.eu. The
-   key can read, overwrite and **delete** every bucket of the project: keep it
-   off shared machines, delete it when the copy is done (step 5).
-2. Configure rclone without leaving the key in the shell history:
+```bash
+bash deploy/research-cloud/download_babymix.sh     # from the repo root
+```
 
-   ```bash
-   sudo apt-get install -y rclone
-   read -rp "LUMI-O access key: " AK; read -rsp "LUMI-O secret key: " SK; echo
-   rclone config create lumi-465002530-private s3 provider=Ceph \
-       endpoint=https://lumidata.eu acl=private env_auth=false \
-       access_key_id="$AK" secret_access_key="$SK" > /dev/null
-   unset AK SK
-   ```
-
-3. Copy and check (297 GB; a Snellius upload took 6 min, the VM's network
-   decides here):
-
-   ```bash
-   SRC=lumi-465002530-private:oellm-index-thomas/baby-test-300gb/baby-mix9
-   mkdir -p /mnt/scratch/index
-   rclone copy "$SRC" /mnt/scratch/index/baby-mix9 --transfers 8 --multi-thread-streams 4 -P
-   rclone check "$SRC" /mnt/scratch/index/baby-mix9 --one-way
-   ```
-
-4. Expected: `00` ... `08`, each with `data.fm9`, `data_offset`, `meta.fm9`,
-   `meta_offset`, `manifest.json` (45 files, 297,232,851,245 bytes:
-   `du -sb /mnt/scratch/index/baby-mix9`).
-5. Remove the key: `rclone config delete lumi-465002530-private`, then
-   delete the key at https://auth.lumidata.eu.
+It downloads 297 GB to `/mnt/scratch/index/baby-mix9` (45 files, shards `00`
+... `08`) and checks every file against LUMI-O. Complete files are skipped,
+so it can be run again. It asks for an access key: make one for project
+465002530 at https://auth.lumidata.eu. The key can read, overwrite and
+**delete** every bucket of the project. The script does not save it; delete
+it at the same page when the copy is done.
 
 Alternative without a LUMI-O key, while the Snellius copy still exists (run
 on Snellius; `-L` because `baby-mix9` there is symlinks):
@@ -100,9 +81,8 @@ numbers along with the disk measurement.
 
 ## 4. Make it reachable over HTTPS
 
-The API listens on 127.0.0.1 only. Pick one way in front of it.
-
-**a) Caddy on ports 80/443** (stable address, needs both ports free and open):
+The API listens on 127.0.0.1 only. Caddy goes in front of it and gets a
+certificate by itself; it needs ports 80 and 443 free and open:
 
 ```bash
 sudo ss -tlnp | grep -E ':(80|443) '     # nothing listed = free
@@ -110,14 +90,6 @@ sudo ss -tlnp | grep -E ':(80|443) '     # nothing listed = free
 sed -i "s/^DOMAIN=.*/DOMAIN=$(hostname -f)/" .env   # or the workspace's public name
 docker compose --profile caddy up -d
 python3 smoke_test.py https://$(grep ^DOMAIN= .env | cut -d= -f2)   # also from your laptop
-```
-
-**b) Cloudflare quick tunnel** (no open ports; the address changes at every
-restart, so for testing only):
-
-```bash
-docker compose --profile tunnel up -d
-docker compose logs tunnel | grep -o 'https://[a-z0-9-]*\.trycloudflare\.com'
 ```
 
 To check first that an open port is reachable at all (as with Flower): open
@@ -141,10 +113,13 @@ To see the same page on the VM first:
 |---|---|
 | status / logs | `docker compose ps`, `docker compose logs -f api` |
 | update code | `git pull && docker compose build api && docker compose up -d` |
-| stop | `docker compose --profile caddy --profile tunnel --profile ui down` |
+| stop | `docker compose --profile caddy --profile ui down` |
 | new token | edit `.env`, `docker compose up -d api`, update the Space secret |
 | limits | `MAX_*` in `.env` (backend), `RATE_PER_MIN` etc. in the Space |
 
-The API logs query type, length and latency per query, not the text. With a
-reboot the containers come back by themselves (`restart: unless-stopped`);
-if `/mnt/scratch` is wiped (e.g. after pausing the workspace), repeat step 2.
+The API logs query type, length and latency per query, not the text.
+
+**After a reboot, stop or pause of the VM, `/mnt/scratch` is wiped** and the
+index is gone. The API container then keeps restarting ("No indexes loaded")
+until you download the index again (step 2) and run
+`docker compose up -d --force-recreate api`.

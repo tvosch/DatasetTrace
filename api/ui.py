@@ -34,13 +34,26 @@ import argparse
 import collections
 import html as _html
 import inspect
+import ipaddress
 import json
 import os
 import threading
 import time
 
+try:
+    import spaces  # only on Hugging Face ZeroGPU Spaces
+except ImportError:
+    spaces = None
+
 import gradio as gr
 import requests
+
+if spaces is not None:
+
+    @spaces.GPU
+    def _unused_gpu():
+        """Never called: ZeroGPU Spaces do not start without a GPU function."""
+
 
 API_TOKEN = os.environ.get("API_TOKEN", "")
 RATE_PER_MIN = int(os.environ.get("RATE_PER_MIN", 20))
@@ -72,9 +85,14 @@ _recent_lock = threading.Lock()
 def _client_ip(request) -> str:
     if request is None:
         return "local"
-    fwd = request.headers.get("x-forwarded-for", "")
-    if fwd:
-        return fwd.split(",")[0].strip()
+    # Rightmost public address: entries further left can be made up by the
+    # visitor, private ones are Hugging Face's own proxies.
+    for ip in reversed(request.headers.get("x-forwarded-for", "").split(",")):
+        try:
+            if ipaddress.ip_address(ip.strip()).is_global:
+                return ip.strip()
+        except ValueError:
+            pass
     return getattr(request.client, "host", None) or "unknown"
 
 
@@ -110,9 +128,11 @@ def _post(api_url: str, payload: dict, timeout: int = 60) -> tuple[dict, int]:
     except requests.exceptions.Timeout:
         return {"error": "Request timed out. The server may be busy."}, 504
     except requests.exceptions.ConnectionError:
-        return {"error": f"Could not connect to API server at {api_url}."}, 503
+        return {"error": "The search server is not reachable right now."}, 503
     except Exception as exc:
-        return {"error": f"Unexpected error: {exc}"}, 500
+        # Log only: the message can contain the backend address.
+        print(f"Query failed: {exc}")
+        return {"error": "The search server gave an unexpected answer."}, 500
 
 
 def _get_indexes(api_url: str) -> list[str]:
@@ -233,27 +253,6 @@ def run_search(
     return header + cards
 
 
-def run_find(api_url: str, index: str, query: str) -> str:
-    """Find tab: return raw suffix-array interval JSON (advanced / debugging view)."""
-    if not query.strip():
-        return "_Please enter a query._"
-    if not index:
-        return "_Please select an index._"
-
-    data, _ = _post(api_url, {"index": index, "query_type": "find", "query": query})
-    if "error" in data:
-        return f"**Error:** {data['error']}"
-
-    cnt = data.get("cnt", 0)
-    segments = data.get("segment_by_shard", [])
-    latency = data.get("latency", 0)
-
-    lines = [f"**Total occurrences:** {cnt:,}  \n_Latency: {latency:.1f} ms_\n"]
-    for i, (lo, hi) in enumerate(segments):
-        lines.append(f"- Shard {i}: [{lo:,}, {hi:,})  (count: {hi - lo:,})")
-    return "\n".join(lines)
-
-
 # ---------------------------------------------------------------------------
 # UI layout
 # ---------------------------------------------------------------------------
@@ -273,11 +272,6 @@ def build_ui(api_url: str, index_names: list[str]) -> gr.Blocks:
         if _rate_limited(request):
             return f"<p>{_SLOW_DOWN}</p>"
         return run_search(api_url, idx, q, mr, mc)
-
-    def find_fn(idx: str, q: str, request: gr.Request) -> str:
-        if _rate_limited(request):
-            return _SLOW_DOWN
-        return run_find(api_url, idx, q)
 
     def refresh_indexes():
         # The backend may have been down when the page started.
@@ -334,18 +328,6 @@ def build_ui(api_url: str, index_names: list[str]) -> gr.Blocks:
                     inputs=[index_dd, q_search, max_results, max_ctx_len],
                     outputs=out_search,
                 )
-
-        # ---- Find (advanced) tab ----
-        with gr.Tab("Find (advanced)"):
-            gr.Markdown(
-                "Return the raw suffix-array intervals per shard.  \n"
-                "Useful for debugging or building custom result retrieval."
-            )
-            q_find = gr.Textbox(label="Query", placeholder="large language models")
-            btn_find = gr.Button("Find", variant="primary")
-            out_find = gr.Markdown()
-            for trigger in (btn_find.click, q_find.submit):
-                trigger(fn=find_fn, inputs=[index_dd, q_find], outputs=out_find)
 
         demo.load(fn=refresh_indexes, outputs=index_dd)
 

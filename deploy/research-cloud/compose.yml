@@ -3,7 +3,6 @@
 #   docker compose build api                 # once per code change, ~10-15 min
 #   docker compose up -d api                 # the API, on 127.0.0.1:5000
 #   docker compose --profile caddy up -d     # + HTTPS on 80/443 (needs DOMAIN)
-#   docker compose --profile tunnel up -d    # or: + Cloudflare quick tunnel
 #   docker compose --profile ui up -d        # local test UI on 127.0.0.1:7860
 #
 # Settings come from .env (copy env.example).
@@ -36,23 +35,13 @@ services:
     profiles: [caddy]
     image: caddy:2
     environment:
-      - DOMAIN=${DOMAIN:?set DOMAIN in .env}
+      - DOMAIN=${DOMAIN:-}  # required for this profile; set it in .env
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
     ports:
       - "80:80"
       - "443:443"
-    depends_on: [api]
-    restart: unless-stopped
-
-  # Public HTTPS address without opening ports: the VM connects out to
-  # Cloudflare. The address (https://<random>.trycloudflare.com) is in
-  # `docker compose logs tunnel` and changes at every restart: testing only.
-  tunnel:
-    profiles: [tunnel]
-    image: cloudflare/cloudflared:latest
-    command: ["tunnel", "--no-autoupdate", "--url", "http://api:5000"]
     depends_on: [api]
     restart: unless-stopped
 

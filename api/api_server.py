@@ -5,11 +5,10 @@ Every query is a POST to /query (or / for backwards compatibility) with a JSON b
 
     {
         "index":      "<index name from config>",
-        "query_type": "count" | "find" | "get_doc_by_rank" | "search",
+        "query_type": "count" | "find" | "search",
         "query":      "<UTF-8 text>",
 
         # Additional fields per query_type:
-        # get_doc_by_rank: "s" (int), "rank" (int), "max_ctx_len" (int, default 200)
         # search:          "max_results" (int, default 10), "max_ctx_len" (int, default 200)
     }
 
@@ -41,6 +40,7 @@ import os
 import sys
 import threading
 import time
+import traceback
 from typing import Any
 
 from flask import Flask, jsonify, request
@@ -63,11 +63,10 @@ MAX_CONCURRENT = int(os.environ.get("MAX_CONCURRENT", 4))
 QUEUE_WAIT = float(os.environ.get("QUEUE_WAIT", 30))
 
 # Fields each query type accepts besides index/query_type/query, with the
-# upper limit of each (None: no limit beyond being a non-negative integer).
-_EXTRA_FIELDS: dict[str, dict[str, int | None]] = {
+# upper limit of each.
+_EXTRA_FIELDS: dict[str, dict[str, int]] = {
     "count": {},
     "find": {},
-    "get_doc_by_rank": {"s": None, "rank": None, "max_ctx_len": MAX_CTX_LEN},
     "search": {"max_results": MAX_RESULTS, "max_ctx_len": MAX_CTX_LEN},
 }
 
@@ -85,7 +84,7 @@ def _extra_args(query_type: str, data: dict) -> dict[str, int]:
         v = data[key]
         if isinstance(v, bool) or not isinstance(v, int) or v < 0:
             raise ValueError(f"{key!r} must be a non-negative integer")
-        out[key] = min(v, limit) if limit is not None else v
+        out[key] = min(v, limit)
     return out
 
 # ---------------------------------------------------------------------------
@@ -154,23 +153,6 @@ class Processor:
     def find(self, query: str) -> dict:
         return self.engine.find(query)
 
-    def get_doc_by_rank(
-        self,
-        query: str,
-        s: int,
-        rank: int,
-        max_ctx_len: int = 200,
-    ) -> dict:
-        result = self.engine.get_doc_by_rank(
-            s=s,
-            rank=rank,
-            needle_len=len(query.encode()),
-            max_ctx_len=max_ctx_len,
-        )
-        if "error" not in result:
-            result["spans"] = _highlight_spans(result["text"], query)
-        return result
-
     def search(
         self,
         query: str,
@@ -190,7 +172,7 @@ class Processor:
     # Dispatch
     # ------------------------------------------------------------------
 
-    _ALLOWED_QUERY_TYPES = frozenset({"count", "find", "get_doc_by_rank", "search"})
+    _ALLOWED_QUERY_TYPES = frozenset({"count", "find", "search"})
 
     def dispatch(self, query_type: str, query: str, **kwargs: Any) -> dict:
         """Validate and call the appropriate query method, returning the result dict."""
@@ -282,7 +264,11 @@ def create_app(processors: dict[str, Processor]) -> Flask:
             return jsonify({"error": f"Missing required field: {exc}"}), 400
         if not isinstance(query, str) or not query:
             return jsonify({"error": "'query' must be a non-empty string."}), 400
-        if len(query.encode("utf-8", "surrogatepass")) > MAX_QUERY_BYTES:
+        try:
+            query_len = len(query.encode())
+        except UnicodeEncodeError:  # lone surrogate, e.g. "\ud800" in the JSON
+            return jsonify({"error": "'query' is not valid Unicode text."}), 400
+        if query_len > MAX_QUERY_BYTES:
             return jsonify(
                 {"error": f"Query longer than {MAX_QUERY_BYTES} bytes."}
             ), 400
@@ -306,14 +292,19 @@ def create_app(processors: dict[str, Processor]) -> Flask:
             return jsonify({"error": "Server busy, try again later."}), 503
         try:
             result = processor.dispatch(query_type, query, **extra)
-        except Exception:
-            log.exception("Unhandled error processing %s request", query_type)
+        except Exception as exc:
+            # Not the exception message: it can contain the query text.
+            log.error(
+                "Unhandled %s processing %s request\n%s",
+                type(exc).__name__, query_type,
+                "".join(traceback.format_tb(exc.__traceback__)),
+            )
             return jsonify({"error": "Internal server error."}), 500
         finally:
             slots.release()
         log.info(
             "%s %s %d bytes %.0f ms",
-            query_type, index, len(query.encode("utf-8", "surrogatepass")),
+            query_type, index, query_len,
             result.get("latency", 0),
         )
         return jsonify(result), 200

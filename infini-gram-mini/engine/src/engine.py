@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +23,21 @@ EARLY_FIRST_ROUND = 8
 
 _REQUIRED_FILES = ("data.fm9", "data_offset")
 _REQUIRED_FILES_WITH_META = ("data.fm9", "data_offset", "meta.fm9", "meta_offset")
+
+
+def _decode_window(raw: bytes) -> tuple[str, int, int]:
+    """Decode a byte window that may start or end inside a UTF-8 character.
+
+    Returns the text without those partial characters, the number of bytes
+    dropped on the left, and the number of bytes kept. Invalid bytes elsewhere
+    (from the corpus itself) become U+FFFD.
+    """
+    left = 0
+    while left < min(3, len(raw)) and raw[left] & 0xC0 == 0x80:
+        left += 1
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    text = decoder.decode(raw[left:])  # not final: an incomplete tail stays pending
+    return text, left, len(raw) - left - len(decoder.getstate()[0])
 
 
 class InfiniGramMiniEngine:
@@ -154,20 +170,18 @@ class InfiniGramMiniEngine:
             raise ValueError(f"max_ctx_len must be non-negative, got {max_ctx_len}.")
 
         result = self._engine.get_doc_by_rank(s, rank, needle_len, max_ctx_len)
+        disp_len, needle_offset = result.disp_len, result.needle_offset
         try:
             text = result.text
-        except UnicodeDecodeError:
-            return {
-                "error": (
-                    "Failed to decode document text as UTF-8. The context window may be "
-                    "cut off mid-character. Try a different max_ctx_len."
-                )
-            }
+        except UnicodeDecodeError as exc:
+            # The window is cut by bytes: drop the partial characters at its edges.
+            text, left, disp_len = _decode_window(exc.object)
+            needle_offset -= left
         return {
             "doc_ix": result.doc_ix,
             "doc_len": result.doc_len,
-            "disp_len": result.disp_len,
-            "needle_offset": result.needle_offset,
+            "disp_len": disp_len,
+            "needle_offset": needle_offset,
             "metadata": result.metadata,
             "text": text,
         }

@@ -6,13 +6,14 @@ leaves the backend. `app.py` in the Space is [api/ui.py](../api/ui.py) as is.
 
 ## Create it (once)
 
-1. On huggingface.co: **New Space**, SDK **Gradio**, hardware **CPU basic**
-   (free), visibility as you like. The page is public only if the Space is.
+1. On huggingface.co: **New Space**, SDK **Gradio**, hardware **ZeroGPU**
+   (free personal account; CPU basic needs a paid plan), visibility
+   **Private** until tested. The page is public only if the Space is. No GPU
+   is used: `api/ui.py` only has an unused GPU function so ZeroGPU starts it.
 2. **Settings → Variables and secrets**:
    - secret `API_TOKEN`: the same value as `API_TOKEN` in the backend's `.env`
    - secret `API_URL`: the backend's HTTPS address, e.g.
-     `https://<hostname>` (Caddy) or `https://<random>.trycloudflare.com`
-     (tunnel). A secret, not a variable, so the address is not shown on the
+     `https://<hostname>`. A secret, not a variable, so the address is not shown on the
      Space page.
    - optional variables: `RATE_PER_MIN` (20), `CONCURRENCY` (4),
      `QUEUE_SIZE` (32), `MAX_RESULTS` (20), `MAX_CTX_LEN` (1000), `UI_NOTE`
@@ -33,6 +34,10 @@ visitors; the first visitor then waits for it to start.
   `CONCURRENCY` queries to the backend at once and `QUEUE_SIZE` waiting;
   Gradio's own programmatic API is closed (`api_open=False`) where the Gradio
   version supports it.
+  The visitor IP is the rightmost public address in `X-Forwarded-For`.
+  Hugging Face does not document that header, so treat this limit as best
+  effort and test it once: if two people on different networks share one
+  limit, `_client_ip` in `api/ui.py` picks a proxy's address.
 - **Backend**: refuses requests without the token (401), caps query length,
   results and context, runs at most `MAX_CONCURRENT` queries at once (503
   when busy), and never returns internal error text. It logs query type,

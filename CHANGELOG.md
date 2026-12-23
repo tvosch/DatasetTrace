@@ -914,26 +914,38 @@ cPouta NVMe VM is ready. Hand-over: `deploy/research-cloud/README.md`.
 - Only the fields each query type uses are passed to the engine (before,
   every extra JSON field became a keyword argument); they must be
   non-negative integers. Unknown fields are ignored.
-- 500 replies no longer contain the exception text. Each query is logged
-  with type, byte length and latency, not the text.
+- `get_doc_by_rank` is no longer served: a rank past the end of the index
+  aborted the process. The page never used it; the engine still has it.
+- 500 replies and the log no longer contain the exception text. Each query is
+  logged with type, byte length and latency, not the text.
 - `create_app_from_config` (gunicorn) sets up logging and exits when no
   index loads. `gunicorn` added to the Docker image.
 
 **UI (`api/ui.py`) doubles as the Space's `app.py`**
 - `API_URL`, `API_TOKEN` and limits from the environment (Space secrets);
   the token goes in the `Authorization` header.
-- Per-IP limit (`RATE_PER_MIN`, 20; IP from `X-Forwarded-For`), Gradio queue
+- Per-IP limit (`RATE_PER_MIN`, 20; IP: rightmost public one in
+  `X-Forwarded-For`), Gradio queue
   (`CONCURRENCY` 4, `QUEUE_SIZE` 32), Gradio's API closed where supported,
   sliders capped at the backend limits, index list refreshed on page load
   (the backend may start after the UI), `UI_NOTE` text under the title.
+- Error messages no longer show the backend address; "Find" tab removed.
+- Starts on ZeroGPU Spaces (free accounts cannot pick CPU basic): an unused
+  `@spaces.GPU` function, only when the `spaces` package is present.
+
+**Engine (`engine.py`)**
+- `get_doc_by_rank`/`search`: context cut in the middle of a UTF-8 character
+  is trimmed to whole characters. Before, the whole result became an error
+  (6-9 of 20 for Greek and Ukrainian queries).
 
 **Added**
 - `deploy/research-cloud/`: `compose.yml` (API under gunicorn on
   127.0.0.1:5000, index mounted read-only; profiles `caddy` for HTTPS on
-  80/443, `tunnel` for a Cloudflare quick tunnel, `ui` for a local test
-  page), `Caddyfile`, `api_config.json` (`baby-mix9`), `env.example`,
-  `smoke_test.py` (standard library only: health, 401 without token, six
-  counts in five languages and code timed first and repeated, one search).
+  80/443, `ui` for a local test page), `Caddyfile`, `api_config.json`
+  (`baby-mix9`), `env.example`,
+  `smoke_test.py` (standard library only: health, 401 without token, counts
+  and searches in five languages and code), `download_babymix.sh` (index from
+  LUMI-O, checked; again after a reboot wiped `/mnt/scratch`).
 - `space/`: `build.sh` fills a Space checkout (`app.py` = `api/ui.py`),
   `card.md` (Space README), `requirements.txt`, `README.md` (setup).
 - `scripts/vm/disk_bench.sh DIR...`: fio random-read latency (4 KiB, direct

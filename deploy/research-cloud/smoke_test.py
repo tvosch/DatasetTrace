@@ -7,7 +7,7 @@ The token comes from $API_TOKEN, else from API_TOKEN in the .env file next to
 this script. Standard library only, so it runs anywhere (VM, Snellius, laptop).
 
 Checks: /health answers; a request without the token is refused (401) when a
-token is set; count and search work. Each query runs twice: the first time
+token is set; count and search work in every language. Each count runs twice: the first time
 reads the index from disk, the second comes from RAM.
 """
 
@@ -94,18 +94,19 @@ def main() -> int:
         print(f"{q:<24} {n!s:>12} {t1:8.2f} {t2:8.3f}")
         ok &= s1 == 200 and s2 == 200
 
-    q = QUERIES[0]
-    s, b, t = call(
-        url, "/query",
-        {"index": index, "query_type": "search", "query": q, "max_results": 3, "max_ctx_len": 100},
-        tok,
-    )
-    docs = b.get("results", [])
-    print(f"\nsearch {q!r}: {s}, {len(docs)} result(s) in {t:.2f} s")
-    if docs and "text" in docs[0]:
-        print(f"  first: {docs[0]['text'][:120]!r}")
-        print(f"  metadata: {str(docs[0].get('metadata', ''))[:200]}")
-    ok &= s == 200 and len(docs) > 0
+    # Many results per language: context is cut by bytes, which must not break
+    # characters of more than one byte (Greek, Ukrainian).
+    print(f"\n{'search':<24} {'results':>12} {'errors':>8} {'s':>8}")
+    for q in QUERIES:
+        s, b, t = call(
+            url, "/query",
+            {"index": index, "query_type": "search", "query": q, "max_results": 20, "max_ctx_len": 101},
+            tok,
+        )
+        docs = b.get("results", [])
+        bad = sum(q not in d.get("text", "") for d in docs)
+        print(f"{q:<24} {len(docs):>12} {bad:>8} {t:8.2f}")
+        ok &= s == 200 and len(docs) > 0 and bad == 0
 
     print("\nOK" if ok else "\nFAIL (see above)")
     return 0 if ok else 1
