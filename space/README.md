@@ -16,7 +16,8 @@ leaves the backend. `app.py` in the Space is [api/ui.py](../api/ui.py) as is.
      `https://<hostname>`. A secret, not a variable, so the address is not shown on the
      Space page.
    - optional variables: `RATE_PER_MIN` (20), `CONCURRENCY` (4),
-     `QUEUE_SIZE` (32), `MAX_RESULTS` (20), `MAX_CTX_LEN` (1000), `UI_NOTE`
+     `QUEUE_SIZE` (32), `PASSAGES` (10), `MAX_RESULTS` (20, after
+     "Show more"), `CONTEXT_BYTES` (300, each side of a match), `UI_NOTE`
 3. Fill and push it:
 
    ```bash

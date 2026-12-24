@@ -22,8 +22,9 @@ settings come from environment variables (Space secrets and variables):
     RATE_PER_MIN    queries per minute per user IP (default 20)
     CONCURRENCY     queries sent to the backend at once (default 4)
     QUEUE_SIZE      waiting queries before new ones are refused (default 32)
-    MAX_RESULTS     search results slider maximum (default 20)
-    MAX_CTX_LEN     context slider maximum, bytes (default 1000)
+    PASSAGES        passages shown per search (default 10)
+    MAX_RESULTS     passages shown after "Show more" (default 20)
+    CONTEXT_BYTES   text shown on each side of a match (default 300)
     UI_NOTE         markdown shown under the title
 """
 
@@ -60,7 +61,8 @@ RATE_PER_MIN = int(os.environ.get("RATE_PER_MIN", 20))
 CONCURRENCY = int(os.environ.get("CONCURRENCY", 4))
 QUEUE_SIZE = int(os.environ.get("QUEUE_SIZE", 32))
 MAX_RESULTS = int(os.environ.get("MAX_RESULTS", 20))
-MAX_CTX_LEN = int(os.environ.get("MAX_CTX_LEN", 1000))
+PASSAGES = min(int(os.environ.get("PASSAGES", 10)), MAX_RESULTS)
+CONTEXT_BYTES = int(os.environ.get("CONTEXT_BYTES", 300))
 UI_NOTE = os.environ.get(
     "UI_NOTE",
     "_Prototype: covers a sample of the collection (about 181 million "
@@ -248,46 +250,49 @@ def run_search(
     index: str,
     query: str,
     max_results: int,
-    max_ctx_len: int,
 ):
-    """Yield the result HTML: first the total count, then also the passages."""
+    """Yield (HTML, more): first the total count, then also the passages.
+
+    more is True if "Show more" can show further passages.
+    """
     if not query.strip():
-        yield _message("Please enter some text to find.")
+        yield _message("Please enter some text to find."), False
         return
     if not index:
-        yield _message("Please select a dataset.")
+        yield _message("Please select a dataset."), False
         return
 
     body = {"index": index, "query": query}
     data, _ = _post(api_url, {**body, "query_type": "count"})
     if "error" in data:
-        yield _message(f"Error: {data['error']}")
+        yield _message(f"Error: {data['error']}"), False
         return
     count = data.get("count", 0)
     if not count:
-        yield _message("No matches found.")
+        yield _message("No matches found."), False
         return
     noun = "match" if count == 1 else "matches"
     total = f"<p style='font-size:18px;'><strong>{count:,}</strong> {noun}</p>"
-    yield total + _message("Loading passages…")
+    yield total + _message("Loading passages…"), False
 
     data, _ = _post(
         api_url,
         {
             **body,
             "query_type": "search",
-            "max_results": int(max_results),
-            "max_ctx_len": int(max_ctx_len),
+            "max_results": max_results,
+            "max_ctx_len": CONTEXT_BYTES,
         },
     )
     if "error" in data:
-        yield total + _message(f"Could not load passages: {data['error']}")
+        yield total + _message(f"Could not load passages: {data['error']}"), False
         return
     docs = data.get("results", [])
     yield (
         total
         + _message(f"Showing {len(docs):,} of {count:,}")
-        + "".join(_render_doc(doc, query) for doc in docs)
+        + "".join(_render_doc(doc, query) for doc in docs),
+        len(docs) < min(count, MAX_RESULTS),
     )
 
 
@@ -300,12 +305,22 @@ def build_ui(api_url: str, index_names: list[str]) -> gr.Blocks:
     """Construct the Gradio interface."""
     default_index = index_names[0] if index_names else None
 
-    # The handler gets the request (for the per-IP limit) from Gradio.
-    def search_fn(idx: str, q: str, mr: int, mc: int, request: gr.Request):
+    # The handlers get the request (for the per-IP limit) from Gradio.
+    # Outputs: result HTML, "Show more" button, the search it belongs to.
+    def search_fn(idx: str, q: str, request: gr.Request):
         if _rate_limited(request):
-            yield _message(_SLOW_DOWN)
+            yield _message(_SLOW_DOWN), gr.Button(visible=False), None
             return
-        yield from run_search(api_url, idx, q, mr, mc)
+        for html, more in run_search(api_url, idx, q, PASSAGES):
+            yield html, gr.Button(visible=more), (idx, q)
+
+    def more_fn(last, request: gr.Request):
+        if not last or _rate_limited(request):
+            gr.Warning(_SLOW_DOWN if last else "Please search again.")
+            return gr.skip(), gr.skip()
+        # Only the final state, so the passages on screen stay until then.
+        *_, (html, more) = run_search(api_url, *last, MAX_RESULTS)
+        return html, gr.Button(visible=more)
 
     def refresh_indexes():
         # The backend may have been down when the page started.
@@ -332,23 +347,19 @@ def build_ui(api_url: str, index_names: list[str]) -> gr.Blocks:
                     label="Text to find", placeholder="Type or paste text"
                 )
                 gr.Examples(EXAMPLES, inputs=query)
-                with gr.Row():
-                    max_results = gr.Slider(
-                        1, MAX_RESULTS, value=min(10, MAX_RESULTS), step=1,
-                        label="Passages to show",
-                    )
-                    max_ctx_len = gr.Slider(
-                        50, MAX_CTX_LEN, value=min(200, MAX_CTX_LEN), step=50,
-                        label="Text around match (bytes)",
-                    )
                 button = gr.Button("Search", variant="primary")
                 out = gr.HTML()
+                more_button = gr.Button("Show more", visible=False)
+                last_search = gr.State()
                 for trigger in (button.click, query.submit):
                     trigger(
                         fn=search_fn,
-                        inputs=[index_dd, query, max_results, max_ctx_len],
-                        outputs=out,
+                        inputs=[index_dd, query],
+                        outputs=[out, more_button, last_search],
                     )
+                more_button.click(
+                    fn=more_fn, inputs=last_search, outputs=[out, more_button]
+                )
 
         gr.Markdown(FOOTER)
         demo.load(fn=refresh_indexes, outputs=index_dd)
