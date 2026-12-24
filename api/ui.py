@@ -87,7 +87,10 @@ FOOTER = (
 )
 # Plain system fonts: nothing to download, and every script looks the same.
 FONT = ["system-ui", "-apple-system", "Segoe UI", "Roboto", "Arial", "sans-serif"]
-CSS = "#datasets .wrap { flex-direction: column; align-items: stretch; }"
+CSS = """
+#datasets .wrap { flex-direction: column; align-items: stretch; }
+#took { align-self: center; }
+"""
 EXAMPLES = [
     "in de afgelopen jaren",
     "the United States",
@@ -241,6 +244,10 @@ def _render_doc(doc: dict, query: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _took(t0: float) -> str:
+    return f"Took {time.perf_counter() - t0:.2f} s"
+
+
 def _message(text: str) -> str:
     return f"<p>{_html.escape(text)}</p>"
 
@@ -306,21 +313,27 @@ def build_ui(api_url: str, index_names: list[str]) -> gr.Blocks:
     default_index = index_names[0] if index_names else None
 
     # The handlers get the request (for the per-IP limit) from Gradio.
-    # Outputs: result HTML, "Show more" button, the search it belongs to.
+    # Outputs: result HTML, "Show more" button, time taken, and for a new
+    # search the search that "Show more" belongs to. The time covers count and
+    # passages including the network, not waiting in Gradio's queue.
     def search_fn(idx: str, q: str, request: gr.Request):
         if _rate_limited(request):
-            yield _message(_SLOW_DOWN), gr.Button(visible=False), None
+            yield _message(_SLOW_DOWN), gr.Button(visible=False), "", None
             return
+        t0 = time.perf_counter()
         for html, more in run_search(api_url, idx, q, PASSAGES):
-            yield html, gr.Button(visible=more), (idx, q)
+            yield html, gr.Button(visible=more), "", (idx, q)
+        if q.strip():
+            yield gr.skip(), gr.skip(), _took(t0), gr.skip()
 
     def more_fn(last, request: gr.Request):
         if not last or _rate_limited(request):
             gr.Warning(_SLOW_DOWN if last else "Please search again.")
-            return gr.skip(), gr.skip()
+            return gr.skip(), gr.skip(), gr.skip()
+        t0 = time.perf_counter()
         # Only the final state, so the passages on screen stay until then.
         *_, (html, more) = run_search(api_url, *last, MAX_RESULTS)
-        return html, gr.Button(visible=more)
+        return html, gr.Button(visible=more), _took(t0)
 
     def refresh_indexes():
         # The backend may have been down when the page started.
@@ -347,7 +360,10 @@ def build_ui(api_url: str, index_names: list[str]) -> gr.Blocks:
                     label="Text to find", placeholder="Type or paste text"
                 )
                 gr.Examples(EXAMPLES, inputs=query)
-                button = gr.Button("Search", variant="primary")
+                with gr.Row():
+                    button = gr.Button("Search", variant="primary", scale=5)
+                    with gr.Column(scale=1, min_width=110, elem_id="took"):
+                        took = gr.Markdown()
                 out = gr.HTML()
                 more_button = gr.Button("Show more", visible=False)
                 last_search = gr.State()
@@ -355,10 +371,10 @@ def build_ui(api_url: str, index_names: list[str]) -> gr.Blocks:
                     trigger(
                         fn=search_fn,
                         inputs=[index_dd, query],
-                        outputs=[out, more_button, last_search],
+                        outputs=[out, more_button, took, last_search],
                     )
                 more_button.click(
-                    fn=more_fn, inputs=last_search, outputs=[out, more_button]
+                    fn=more_fn, inputs=last_search, outputs=[out, more_button, took]
                 )
 
         gr.Markdown(FOOTER)
