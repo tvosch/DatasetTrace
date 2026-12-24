@@ -29,6 +29,8 @@ Public deployment (environment variables, read at start):
     MAX_QUERY_BYTES  longest query accepted (default 1000)
     MAX_RESULTS      upper limit for search max_results (default 20)
     MAX_CTX_LEN      upper limit for max_ctx_len, bytes (default 1000)
+    RATE_PER_MIN     queries answered per minute, all clients together; more
+                     get 429 (default 600, 0 = no limit)
     MAX_CONCURRENT   queries run at once; more wait up to QUEUE_WAIT
                      seconds (default 4 and 30), then get 503
 
@@ -40,6 +42,7 @@ Usage
 from __future__ import annotations
 
 import argparse
+import collections
 import hmac
 import json
 import logging
@@ -66,6 +69,7 @@ log = logging.getLogger(__name__)
 MAX_QUERY_BYTES = int(os.environ.get("MAX_QUERY_BYTES", 1000))
 MAX_RESULTS = int(os.environ.get("MAX_RESULTS", 20))
 MAX_CTX_LEN = int(os.environ.get("MAX_CTX_LEN", 1000))
+RATE_PER_MIN = int(os.environ.get("RATE_PER_MIN", 600))
 MAX_CONCURRENT = int(os.environ.get("MAX_CONCURRENT", 4))
 QUEUE_WAIT = float(os.environ.get("QUEUE_WAIT", 30))
 
@@ -268,6 +272,22 @@ def create_app(processors: dict[str, Processor]) -> Flask:
     if not token:
         log.warning("API_TOKEN is not set: anyone who can reach this port can query.")
     slots = threading.BoundedSemaphore(MAX_CONCURRENT)
+    # Times of the queries of the last minute. One limit for all clients: they
+    # all hold the same token, and behind the proxy they share an address.
+    recent: collections.deque = collections.deque()
+    recent_lock = threading.Lock()
+
+    def _over_rate() -> bool:
+        if RATE_PER_MIN <= 0:
+            return False
+        now = time.monotonic()
+        with recent_lock:
+            while recent and now - recent[0] > 60:
+                recent.popleft()
+            if len(recent) >= RATE_PER_MIN:
+                return True
+            recent.append(now)
+        return False
 
     def _authorized() -> bool:
         if not token:
@@ -293,6 +313,8 @@ def create_app(processors: dict[str, Processor]) -> Flask:
     def _handle_query():
         if not _authorized():
             return jsonify({"error": "Unauthorized"}), 401
+        if _over_rate():
+            return jsonify({"error": "Too many queries right now, try again in a minute."}), 429
         data = request.get_json(force=True, silent=True)
         if not isinstance(data, dict):
             return jsonify({"error": "Body must be a JSON object."}), 400

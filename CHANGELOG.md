@@ -978,6 +978,9 @@ cPouta NVMe VM is ready. Hand-over: `deploy/research-cloud/README.md`.
 - `count` and `search` return `by_dataset`, and results a `dataset`.
 - A query with a NUL character is refused (it matched the end of each shard).
 - Datasets are named after the config entry that lists the shard.
+- Research Cloud deployment: containers run without root or capabilities, on a
+  read-only file system, with memory and log size limits. The API answers at
+  most `RATE_PER_MIN` queries a minute (429 above it).
 - The web page has one search box: total, count per dataset and random examples.
   It needs this version of the API. Lengths are in characters, not bytes.
 

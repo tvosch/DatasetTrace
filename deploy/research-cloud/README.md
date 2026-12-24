@@ -123,3 +123,17 @@ The API logs query type, length and latency per query, not the text.
 index is gone. The API container then keeps restarting ("No indexes loaded")
 until you download the index again (step 2) and run
 `docker compose up -d --force-recreate api`.
+
+## Security
+
+- Only ports 80 and 443 (Caddy) and 22 (SSH) are open. The API listens on 127.0.0.1 and refuses
+  every query without the token.
+- The containers run without root or Linux capabilities, on a read-only file system, with memory
+  and log size limits (`compose.yml`). The API runs as `nobody`: the index files and `api/` must be
+  readable by everyone.
+- Two rate limits: the Space allows 20 queries a minute per visitor, the API `RATE_PER_MIN` (600) a
+  minute in total, so a leaked token cannot be used without limit. Replace a leaked token as in the
+  table above.
+- Restrict port 22 in the Research Cloud portal to the addresses you log in from, but keep
+  Research Cloud's own management access: it logs in as `ubuntu` and `root`.
+- Every member of the collaboration has an account with sudo on the VM and can read `.env`.
