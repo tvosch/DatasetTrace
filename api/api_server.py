@@ -9,8 +9,14 @@ Every query is a POST to /query (or / for backwards compatibility) with a JSON b
         "query":      "<UTF-8 text>",
 
         # Additional fields per query_type:
-        # search:          "max_results" (int, default 10), "max_ctx_len" (int, default 200)
+        # search:          "max_results" (int, default 10), "max_ctx_len" (int, default 200),
+        #                  "seed" (int, default 0): another seed shows other matches
     }
+
+"count" and "search" also return "by_dataset": occurrences per source dataset,
+and "search" the total "count" and a "dataset" for each result. The names come
+from the source paths in each shard's manifest.json. The results of "search"
+are a random sample of all matches.
 
 All responses include a "latency" field (milliseconds). Other fields are
 ignored.
@@ -67,7 +73,7 @@ QUEUE_WAIT = float(os.environ.get("QUEUE_WAIT", 30))
 _EXTRA_FIELDS: dict[str, dict[str, int]] = {
     "count": {},
     "find": {},
-    "search": {"max_results": MAX_RESULTS, "max_ctx_len": MAX_CTX_LEN},
+    "search": {"max_results": MAX_RESULTS, "max_ctx_len": MAX_CTX_LEN, "seed": 2**31},
 }
 
 
@@ -116,6 +122,20 @@ def _highlight_spans(text: str, needle: str) -> list[tuple[str, str | None]]:
     return spans
 
 
+def _dataset_names(shard_dirs: list[str]) -> list[str]:
+    """Source dataset per shard: the source files' directory below the common root."""
+    dirs = []
+    for d in shard_dirs:
+        try:
+            with open(os.path.join(d, "manifest.json")) as fh:
+                dirs.append(os.path.dirname(json.load(fh)["slices"][0][0]))
+        except (OSError, ValueError, LookupError):
+            dirs.append("unknown/" + os.path.basename(d))
+    known = {d for d in dirs if d.startswith("/")}
+    root = os.path.commonpath(known) if len(known) > 1 else os.path.dirname(next(iter(known), ""))
+    return [os.path.relpath(d, root) if d in known else d for d in dirs]
+
+
 # ---------------------------------------------------------------------------
 # Processor — wraps one InfiniGramMiniEngine with query dispatch
 # ---------------------------------------------------------------------------
@@ -135,6 +155,7 @@ class Processor:
             load_to_ram=config["load_to_ram"],
             get_metadata=config["get_metadata"],
         )
+        self.datasets = _dataset_names(self.engine._index_dirs)
         elapsed = time.perf_counter() - t0
         log.info(
             'Loaded index "%s" (%d shard(s)) in %.2f s',
@@ -147,8 +168,14 @@ class Processor:
     # Query methods (each returns a dict with a "latency" key added by dispatch)
     # ------------------------------------------------------------------
 
+    def _totals(self, segments: list[tuple[int, int]]) -> dict:
+        by: dict[str, int] = {}
+        for name, (lo, hi) in zip(self.datasets, segments):
+            by[name] = by.get(name, 0) + hi - lo
+        return {"count": sum(by.values()), "by_dataset": by}
+
     def count(self, query: str) -> dict:
-        return self.engine.count(query)
+        return self._totals(self.engine.find(query)["segment_by_shard"])
 
     def find(self, query: str) -> dict:
         return self.engine.find(query)
@@ -158,15 +185,19 @@ class Processor:
         query: str,
         max_results: int = 10,
         max_ctx_len: int = 200,
+        seed: int = 0,
     ) -> dict:
-        """Run a search and return up to *max_results* documents with span highlights."""
+        """Up to *max_results* randomly chosen matches with span highlights, and totals."""
+        found = self.engine.find(query)
         docs = self.engine.search(
-            query, max_results=max_results, max_ctx_len=max_ctx_len
+            query, max_results=max_results, max_ctx_len=max_ctx_len, sample_seed=seed,
+            segments=found["segment_by_shard"],
         )
         for doc in docs:
+            doc["dataset"] = self.datasets[doc.pop("shard")]
             if "error" not in doc:
                 doc["spans"] = _highlight_spans(doc["text"], query)
-        return {"results": docs}
+        return {"results": docs, **self._totals(found["segment_by_shard"])}
 
     # ------------------------------------------------------------------
     # Dispatch
@@ -262,8 +293,9 @@ def create_app(processors: dict[str, Processor]) -> Flask:
             query = data["query"]
         except KeyError as exc:
             return jsonify({"error": f"Missing required field: {exc}"}), 400
-        if not isinstance(query, str) or not query:
-            return jsonify({"error": "'query' must be a non-empty string."}), 400
+        # Byte 0 only marks the end of each shard; it is not in any document.
+        if not isinstance(query, str) or not query or "\x00" in query:
+            return jsonify({"error": "'query' must be a non-empty string without NUL."}), 400
         try:
             query_len = len(query.encode())
         except UnicodeEncodeError:  # lone surrogate, e.g. "\ud800" in the JSON

@@ -304,7 +304,8 @@ engine.get_doc_by_rank(s=0, rank=442381579355, needle_len=27, max_ctx_len=200)
 
 ## Indexing a new dataset
 
-Supported input formats: `.parquet` (with `text` column), `.jsonl`, `.json.gz`, `.zst`.
+Supported input formats: `.parquet` (with `text` column), `.jsonl`, `.json.gz`, `.jsonl.gz`, `.zst`.
+Other files are not indexed; the log names each one.
 
 ```bash
 python -m indexing.indexing \
@@ -332,6 +333,16 @@ lines once and writes `INDEX_ROOT/NAME/shards.json`, then submits `scripts/index
 as an array that depends on it. Each task builds on node-local NVMe and copies the finished
 shard to `/projects/0/hpmlprjs/$USER/indexes/NAME/NN/` (renamed into place only when complete).
 Do not write final indexes to `/scratch-shared`: it is purged after 14 days without changes.
+
+Pass `--source_root` with the root of the collection (e.g. `.../openeurollm/baby`). Results then name
+their source as `hplt-3.0/release/nld_Latn/shard_0000.jsonl.zst`; without it only the file name is
+stored, which is the same for every language, and it cannot be changed after the build.
+
+A shard is complete when its `manifest.json` exists. Before writing it, the build searches the new
+shard for 200 random passages of its own input and stops on any wrong answer (`self_check` in the
+manifest; `null` means the query engine was not available and nothing was checked). A build that was
+killed continues after its last finished step. `scripts/test_build.py` compares small builds of
+difficult data with a plain text scan; run it after changing the indexer or the engine.
 
 ### Tuning `--num_shards`
 

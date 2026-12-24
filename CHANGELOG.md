@@ -954,6 +954,30 @@ cPouta NVMe VM is ready. Hand-over: `deploy/research-cloud/README.md`.
   with docker-ce) and stops if the disk is mounted elsewhere than the
   given mountpoint.
 
+### Audit before the full build (2026-12-24)
+
+**Fixed, build (`indexing.py`)**
+- With more than 1,000 sort jobs (`--cpus` x memory batches, e.g. 192 CPUs and
+  `--mem 300` above 107 GB of text) and a remainder over 1,000 bytes, the end of
+  the text was left out of the suffix array. Settings used so far had fewer jobs.
+- A build killed in step 1 and started again in the same directory continued from
+  half-written files and reported success with documents missing. Finished steps
+  are now recorded (`steps.json`), and `manifest.json` is written last. The Slurm
+  scripts build in an empty node-local directory and were not affected.
+- Files with an unsupported extension were skipped silently; now logged.
+  `.jsonl.gz` is accepted.
+- A bad record stops the build with its file and line.
+
+**Added, build**
+- `--source_root`, self-check of every shard, size check after the merge.
+- `scripts/test_build.py`.
+
+**Changed, queries**
+- `/query` `search` returns a random sample of all matches (`seed` for others).
+  Before, it was the first matches in alphabetical order of the text that follows.
+- `count` and `search` return `by_dataset`, and results a `dataset`.
+- A query with a NUL character is refused (it matched the end of each shard).
+
 ### Not changed yet
 - `--cpus` stays 64 on exclusive 192-core genoa nodes; try 192 on a later
   run.

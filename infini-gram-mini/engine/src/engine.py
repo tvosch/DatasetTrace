@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import codecs
 import os
+import random
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
@@ -38,6 +39,21 @@ def _decode_window(raw: bytes) -> tuple[str, int, int]:
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     text = decoder.decode(raw[left:])  # not final: an incomplete tail stays pending
     return text, left, len(raw) - left - len(decoder.getstate()[0])
+
+
+def _sample_ranks(
+    segments: list[tuple[int, int]], k: int, seed: str
+) -> list[tuple[int, int]]:
+    """k random (shard, rank) pairs out of all matches (all of them if there are fewer)."""
+    total = sum(hi - lo for lo, hi in segments)
+    picks = []
+    for i in random.Random(seed).sample(range(total), min(k, total)):
+        for s, (lo, hi) in enumerate(segments):
+            if i < hi - lo:
+                picks.append((s, lo + i))
+                break
+            i -= hi - lo
+    return picks
 
 
 class InfiniGramMiniEngine:
@@ -202,6 +218,8 @@ class InfiniGramMiniEngine:
         max_parallel: int | None = None,
         split: bool = False,
         early_stop: bool = False,
+        sample_seed: int | None = None,
+        segments: list[tuple[int, int]] | None = None,
     ) -> list[EngineResponse[DocResponse]]:
         """Find occurrences and retrieve up to *max_results* documents round-robin across shards.
 
@@ -215,8 +233,15 @@ class InfiniGramMiniEngine:
         occurrences are found (C++ Engine::find_first): far fewer shards
         searched for common queries; the documents then come from the
         searched shards only. Ignores split.
+        sample_seed: None takes the first matches of each shard in suffix-array
+        order, i.e. alphabetically by the text that follows the query (line
+        breaks and symbols first). An integer takes a random sample of all
+        matches instead, the same one for the same query and seed.
+        segments: segment_by_shard of an earlier find(query), to not search again.
         """
-        if early_stop and query:
+        if segments is not None:
+            find_result = {"segment_by_shard": segments}
+        elif early_stop and query:
             r = self._engine.find_first(query, max_results, EARLY_FIRST_ROUND)
             find_result = {"cnt": r.cnt, "segment_by_shard": r.segment_by_shard}
         else:
@@ -226,8 +251,12 @@ class InfiniGramMiniEngine:
 
         needle_len = len(query.encode())
 
-        # Pick (shard, rank) pairs round-robin across shards, in result order.
         segments = find_result["segment_by_shard"]
+        if sample_seed is not None:
+            picks = _sample_ranks(segments, max_results, f"{sample_seed}:{query}")
+            return self._fetch(picks, needle_len, max_ctx_len, max_parallel)
+
+        # Pick (shard, rank) pairs round-robin across shards, in result order.
         pointers = [lo for lo, _ in segments]
         ends = [hi for _, hi in segments]
         picks: list[tuple[int, int]] = []
@@ -243,10 +272,23 @@ class InfiniGramMiniEngine:
             if not advanced:
                 break
 
+        return self._fetch(picks, needle_len, max_ctx_len, max_parallel)
+
+    def _fetch(
+        self,
+        picks: list[tuple[int, int]],
+        needle_len: int,
+        max_ctx_len: int,
+        max_parallel: int | None,
+    ) -> list[EngineResponse[DocResponse]]:
+        """Retrieve the documents of (shard, rank) pairs; adds the shard number to each."""
+
+        def one(pick: tuple[int, int]) -> EngineResponse[DocResponse]:
+            s, rank = pick
+            return {**self.get_doc_by_rank(s, rank, needle_len, max_ctx_len), "shard": s}
+
         workers = min(len(picks), max_parallel or len(picks))
         if workers <= 1:
-            return [self.get_doc_by_rank(s, r, needle_len, max_ctx_len) for s, r in picks]
+            return [one(p) for p in picks]
         with ThreadPoolExecutor(workers) as ex:
-            return list(
-                ex.map(lambda p: self.get_doc_by_rank(p[0], p[1], needle_len, max_ctx_len), picks)
-            )
+            return list(ex.map(one, picks))

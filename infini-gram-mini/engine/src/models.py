@@ -33,5 +33,6 @@ class DocResponse(TypedDict):
     doc_len: int
     disp_len: int
     needle_offset: int
+    shard: int  # set by search()
     metadata: str
     text: str
