@@ -977,6 +977,9 @@ cPouta NVMe VM is ready. Hand-over: `deploy/research-cloud/README.md`.
   Before, it was the first matches in alphabetical order of the text that follows.
 - `count` and `search` return `by_dataset`, and results a `dataset`.
 - A query with a NUL character is refused (it matched the end of each shard).
+- Datasets are named after the config entry that lists the shard.
+- The web page has one search box: total, count per dataset and random examples.
+  It needs this version of the API. Lengths are in characters, not bytes.
 
 ### Not changed yet
 - `--cpus` stays 64 on exclusive 192-core genoa nodes; try 192 on a later

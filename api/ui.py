@@ -1,9 +1,8 @@
 """
 infini-gram-mini Gradio UI.
 
-Connects to the API server and provides a simple web interface for:
-  - Counting n-gram occurrences across indexed corpora
-  - Searching for and browsing matching documents
+Connects to the API server and provides one search box: how often a text
+occurs (in total and per dataset), and random examples of where.
 
 Usage
 -----
@@ -24,7 +23,8 @@ settings come from environment variables (Space secrets and variables):
     CONCURRENCY     queries sent to the backend at once (default 4)
     QUEUE_SIZE      waiting queries before new ones are refused (default 32)
     MAX_RESULTS     search results slider maximum (default 20)
-    MAX_CTX_LEN     context slider maximum, bytes (default 1000)
+    MAX_CTX_LEN     longest context asked from the API, bytes; the slider goes
+                    to half of it, in characters (default 1000)
     UI_NOTE         markdown shown under the title
 """
 
@@ -37,6 +37,7 @@ import inspect
 import ipaddress
 import json
 import os
+import re
 import threading
 import time
 
@@ -63,10 +64,37 @@ MAX_RESULTS = int(os.environ.get("MAX_RESULTS", 20))
 MAX_CTX_LEN = int(os.environ.get("MAX_CTX_LEN", 1000))
 UI_NOTE = os.environ.get(
     "UI_NOTE",
-    "Prototype. Exact-match search: finds where a piece of text occurs "
-    "verbatim in the indexed training data. Queries pass through this page "
-    "and our server; the server does not store query text.",
+    "_Prototype: covers a sample of the collection (about 181 million "
+    "documents), so no match here does not mean the text is absent from the "
+    "full pretraining data. Our server does not store query text._",
 )
+
+TITLE = "OpenEuroLLM pretraining data search"
+INTRO = """
+Check whether a piece of text occurs word for word in the data used to pretrain
+[Prelude 9B](https://huggingface.co/openeurollm/prelude-base), the open
+European language model by [OpenEuroLLM](https://openeurollm.eu/).
+[About the pretraining data](https://github.com/OpenEuroLLM/training-data-collection/blob/main/baby/README.md)
+
+**What can I search for?** A name, a phrase, a sentence or a line of code, in
+any language. Matching is exact, including spaces and punctuation, and parts of
+words match too.
+"""
+FOOTER = (
+    "Built on [infini-gram mini](https://infini-gram-mini.io/). Personal data "
+    "was masked in the pretraining data before indexing."
+)
+# Plain system fonts: nothing to download, and every script looks the same.
+FONT = ["system-ui", "-apple-system", "Segoe UI", "Roboto", "Arial", "sans-serif"]
+CSS = "#datasets .wrap { flex-direction: column; align-items: stretch; }"
+EXAMPLES = [
+    "in de afgelopen jaren",
+    "the United States",
+    "της Ελλάδας",
+    "в Україні",
+    "en el año",
+    "def __init__(self",
+]
 
 # ---------------------------------------------------------------------------
 # API helpers
@@ -150,10 +178,26 @@ def _get_indexes(api_url: str) -> list[str]:
 
 _CARD_STYLE = (
     "border:1px solid #ddd; border-radius:8px; padding:14px; margin:10px 0; "
-    "font-family:monospace; font-size:13px; line-height:1.6; background:#fafafa;"
+    "font-family:monospace; font-size:13px; line-height:1.6; background:#fafafa; overflow-wrap:anywhere;"
 )
 _META_STYLE = "color:#666; font-size:11px; margin-bottom:6px; word-break:break-all;"
-_MARK_STYLE = "background:#ffe066; padding:0 2px; border-radius:3px;"
+# Set on the text itself: Gradio's dark mode overrides an inherited colour.
+_TEXT_STYLE = "color:#222;"
+_MARK_STYLE = "background:#ffe066; color:#222; padding:0 2px; border-radius:3px;"
+
+
+def _source(meta) -> str:
+    """Where a document came from: its URL, or repository and file for code.
+
+    Shown as plain text, not a link: the pages are unchecked web crawl data.
+    """
+    if not isinstance(meta, dict):
+        return ""
+    inner = meta.get("metadata")
+    m = {**meta, **inner} if isinstance(inner, dict) else meta
+    if m.get("max_stars_repo_name"):
+        return f"{m['max_stars_repo_name']}: {m.get('max_stars_repo_path', '')}"
+    return str(m.get("url") or m.get("u") or m.get("source") or "")
 
 
 def _render_doc(doc: dict, query: str) -> str:
@@ -166,11 +210,9 @@ def _render_doc(doc: dict, query: str) -> str:
     meta_raw = doc.get("metadata", "")
     try:
         meta_obj = json.loads(meta_raw) if isinstance(meta_raw, str) else meta_raw
-        meta_str = _html.escape(
-            meta_obj.get("source", str(meta_raw))
-            if isinstance(meta_obj, dict)
-            else str(meta_raw)
-        )
+        meta_str = _html.escape(_source(meta_obj) or str(meta_raw))
+        if doc.get("dataset"):
+            meta_str = f"<strong style='color:#222;'>{_html.escape(doc['dataset'])}</strong> · {meta_str}"
     except Exception:
         meta_str = _html.escape(str(meta_raw))
 
@@ -178,6 +220,8 @@ def _render_doc(doc: dict, query: str) -> str:
     spans = doc.get("spans") or [(doc.get("text", ""), None)]
     parts: list[str] = []
     for fragment, label in spans:
+        if label is None:  # at most one blank line in a row
+            fragment = re.sub(r"\n\s*\n", "\n\n", fragment)
         escaped = _html.escape(fragment).replace("\n", "<br>")
         if label is not None:
             parts.append(f'<mark style="{_MARK_STYLE}">{escaped}</mark>')
@@ -188,7 +232,7 @@ def _render_doc(doc: dict, query: str) -> str:
     return (
         f'<div style="{_CARD_STYLE}">'
         f'<div style="{_META_STYLE}">{meta_str}</div>'
-        f"<div>{text_html}</div>"
+        f'<div style="{_TEXT_STYLE}">{text_html}</div>'
         f"</div>"
     )
 
@@ -198,22 +242,27 @@ def _render_doc(doc: dict, query: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def run_count(api_url: str, index: str, query: str) -> str:
-    """Count tab: return markdown-formatted count result."""
-    if not query.strip():
-        return "_Please enter a query._"
-    if not index:
-        return "_Please select an index._"
-
-    data, status = _post(
-        api_url, {"index": index, "query_type": "count", "query": query}
-    )
-    if "error" in data:
-        return f"**Error:** {data['error']}"
-
-    count = data.get("count", 0)
-    latency = data.get("latency", 0)
-    return f"**{count:,}** occurrence(s)  \n_Latency: {latency:.1f} ms_"
+def _summary(data: dict, shown: int) -> str:
+    """Total count, and the count per dataset if more than one was searched."""
+    count = data["count"]
+    if not count:
+        return (
+            "<p><strong>Not found.</strong> Only exact matches count: check capitals, "
+            "accents, spaces and punctuation, or try a shorter piece of text.</p>"
+        )
+    times = "time" if count == 1 else "times"
+    out = f"<p><strong style='font-size:1.3em;'>Found {count:,} {times}</strong></p>"
+    by_dataset = sorted(data["by_dataset"].items(), key=lambda x: -x[1])
+    if len(by_dataset) > 1:
+        rows = "".join(
+            f"<tr><td style='padding:3px 12px;'>{_html.escape(name)}</td>"
+            f"<td style='padding:3px 12px; text-align:right;'>{n:,}</td></tr>"
+            for name, n in by_dataset
+        )
+        out += f"<table style='width:auto; margin:8px 0;'>{rows}</table>"
+    if shown < count:
+        out += f"<p>{shown} random example{'s' if shown > 1 else ''}:</p>"
+    return out
 
 
 def run_search(
@@ -221,14 +270,17 @@ def run_search(
     index: str,
     query: str,
     max_results: int,
-    max_ctx_len: int,
+    context: int,
 ) -> str:
-    """Search tab: return HTML-formatted document cards."""
+    """Count and search in one go: totals and document cards as HTML."""
     if not query.strip():
-        return "<p><em>Please enter a query.</em></p>"
+        return "<p><em>Please enter a text.</em></p>"
     if not index:
-        return "<p><em>Please select an index.</em></p>"
+        return "<p><em>Please select a dataset.</em></p>"
 
+    # The API counts context in bytes; Greek and Cyrillic letters take two.
+    # The query tells which script to expect.
+    per_char = len(query.encode()) / len(query)
     data, status = _post(
         api_url,
         {
@@ -236,21 +288,14 @@ def run_search(
             "query_type": "search",
             "query": query,
             "max_results": int(max_results),
-            "max_ctx_len": int(max_ctx_len),
+            "max_ctx_len": min(round(context * per_char), MAX_CTX_LEN),
         },
     )
-
     if "error" in data:
         return f"<p><strong>Error:</strong> {_html.escape(data['error'])}</p>"
 
-    docs = data.get("results", [])
-    if not docs:
-        return "<p><em>No results found.</em></p>"
-
-    latency = data.get("latency", 0)
-    header = f"<p style='color:#666; font-size:12px;'>Showing {len(docs)} result(s) — {latency:.1f} ms</p>"
-    cards = "".join(_render_doc(doc, query) for doc in docs)
-    return header + cards
+    docs = data["results"]
+    return _summary(data, len(docs)) + "".join(_render_doc(doc, query) for doc in docs)
 
 
 # ---------------------------------------------------------------------------
@@ -263,11 +308,6 @@ def build_ui(api_url: str, index_names: list[str]) -> gr.Blocks:
     default_index = index_names[0] if index_names else None
 
     # Handlers get the request (for the per-IP limit) from Gradio.
-    def count_fn(idx: str, q: str, request: gr.Request) -> str:
-        if _rate_limited(request):
-            return _SLOW_DOWN
-        return run_count(api_url, idx, q)
-
     def search_fn(idx: str, q: str, mr: int, mc: int, request: gr.Request) -> str:
         if _rate_limited(request):
             return f"<p>{_SLOW_DOWN}</p>"
@@ -276,59 +316,50 @@ def build_ui(api_url: str, index_names: list[str]) -> gr.Blocks:
     def refresh_indexes():
         # The backend may have been down when the page started.
         names = _get_indexes(api_url) or index_names
-        return gr.Dropdown(choices=names, value=names[0] if names else None)
+        return gr.Radio(choices=names, value=names[0] if names else None)
 
-    with gr.Blocks(title="infini-gram-mini") as demo:
-        gr.Markdown(
-            "# infini-gram-mini\n"
-            "Exact n-gram search over large text corpora via FM-index."
-        )
+    with gr.Blocks(title=TITLE) as demo:
+        gr.Markdown(f"# {TITLE}\n{INTRO}")
         if UI_NOTE:
             gr.Markdown(UI_NOTE)
 
-        # Shared index selector at the top
-        index_dd = gr.Dropdown(
-            choices=index_names,
-            value=default_index,
-            label="Index",
-            info="Select the corpus to search.",
-        )
-
-        # ---- Count tab ----
-        with gr.Tab("Count"):
-            gr.Markdown("Count how many times a query string appears in the corpus.")
-            q_count = gr.Textbox(
-                label="Query", placeholder="natural language processing"
-            )
-            btn_count = gr.Button("Count", variant="primary")
-            out_count = gr.Markdown()
-            for trigger in (btn_count.click, q_count.submit):
-                trigger(fn=count_fn, inputs=[index_dd, q_count], outputs=out_count)
-
-        # ---- Search tab ----
-        with gr.Tab("Search"):
-            gr.Markdown(
-                "Search for a query string and browse matching document contexts."
-            )
-            q_search = gr.Textbox(label="Query", placeholder="transformer model")
-            with gr.Row():
-                max_results = gr.Slider(
-                    1, MAX_RESULTS, value=min(10, MAX_RESULTS), step=1,
-                    label="Max results",
-                )
-                max_ctx_len = gr.Slider(
-                    50, MAX_CTX_LEN, value=min(200, MAX_CTX_LEN), step=50,
-                    label="Context (bytes)",
-                )
-            btn_search = gr.Button("Search", variant="primary")
-            out_search = gr.HTML()
-            for trigger in (btn_search.click, q_search.submit):
-                trigger(
-                    fn=search_fn,
-                    inputs=[index_dd, q_search, max_results, max_ctx_len],
-                    outputs=out_search,
+        with gr.Row():
+            with gr.Column(scale=1, min_width=240):
+                # Shared index selector; the backend lists "All" first
+                index_dd = gr.Radio(
+                    choices=index_names,
+                    value=default_index,
+                    label="Search in",
+                    elem_id="datasets",
                 )
 
+            with gr.Column(scale=3, min_width=320):
+                query = gr.Textbox(
+                    label="Text to find",
+                    info="Capital letters matter: “United States” and “united states” "
+                    "give different results.",
+                    placeholder="Type or paste text",
+                )
+                gr.Examples(EXAMPLES, inputs=query)
+                with gr.Accordion("Options", open=False):
+                    max_results = gr.Slider(
+                        1, MAX_RESULTS, value=min(10, MAX_RESULTS), step=1,
+                        label="Examples to show",
+                    )
+                    context = gr.Slider(
+                        50, MAX_CTX_LEN // 2, value=min(200, MAX_CTX_LEN // 2), step=50,
+                        label="Text shown before and after (characters, approximate)",
+                    )
+                button = gr.Button("Search", variant="primary")
+                out = gr.HTML()
+                for trigger in (button.click, query.submit):
+                    trigger(
+                        fn=search_fn,
+                        inputs=[index_dd, query, max_results, context],
+                        outputs=out,
+                    )
+
+        gr.Markdown(FOOTER)
         demo.load(fn=refresh_indexes, outputs=index_dd)
 
     return demo
@@ -390,7 +421,9 @@ def main() -> None:
         server_name="0.0.0.0",
         server_port=args.port,
         share=share,
-        **_supported(demo.launch, theme=gr.themes.Soft(), show_api=False),
+        **_supported(
+            demo.launch, theme=gr.themes.Soft(font=FONT), css=CSS, show_api=False
+        ),
     )
 
 
