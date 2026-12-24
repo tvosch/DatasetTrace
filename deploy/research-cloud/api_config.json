@@ -1,8 +1,10 @@
 [
-    {
-        "name": "baby-mix9",
-        "index_dirs": "/index",
-        "load_to_ram": false,
-        "get_metadata": true
-    }
+    {"name": "All", "index_dirs": "/index", "load_to_ram": false, "get_metadata": true},
+    {"name": "HPLT 3.0 (Dutch)", "index_dirs": ["/index/00"], "load_to_ram": false, "get_metadata": true},
+    {"name": "HPLT 3.0 (Greek)", "index_dirs": ["/index/03", "/index/04"], "load_to_ram": false, "get_metadata": true},
+    {"name": "HPLT 3.0 (Ukrainian)", "index_dirs": ["/index/05", "/index/06"], "load_to_ram": false, "get_metadata": true},
+    {"name": "DCLM (English)", "index_dirs": ["/index/01"], "load_to_ram": false, "get_metadata": true},
+    {"name": "Nemotron-CC (English)", "index_dirs": ["/index/07"], "load_to_ram": false, "get_metadata": true},
+    {"name": "FinePDFs (Spanish)", "index_dirs": ["/index/08"], "load_to_ram": false, "get_metadata": true},
+    {"name": "StarCoder (code)", "index_dirs": ["/index/02"], "load_to_ram": false, "get_metadata": true}
 ]

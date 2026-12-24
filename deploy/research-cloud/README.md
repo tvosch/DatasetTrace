@@ -72,7 +72,7 @@ sed -i "s/^API_TOKEN=.*/API_TOKEN=$(openssl rand -hex 32)/" .env
 # check INDEX_DIR in .env (default /mnt/scratch/index/baby-mix9)
 docker compose build api          # ~10-15 min, again after code changes
 docker compose up -d api
-docker compose logs -f api        # wait for: Loaded index "baby-mix9" (9 shard(s))
+docker compose logs -f api        # wait for: Loaded index "All" (9 shard(s)) and 7 datasets
 python3 smoke_test.py             # health, 401 without token, counts, one search
 ```
 
