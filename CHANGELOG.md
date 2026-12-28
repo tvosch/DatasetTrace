@@ -927,7 +927,7 @@ cPouta NVMe VM is ready. Hand-over: `deploy/research-cloud/README.md`.
 - Per-IP limit (`RATE_PER_MIN`, 20; IP: rightmost public one in
   `X-Forwarded-For`), Gradio queue
   (`CONCURRENCY` 4, `QUEUE_SIZE` 32), Gradio's API closed where supported,
-  sliders capped at the backend limits, index list refreshed on page load
+  index list refreshed on page load
   (the backend may start after the UI), `UI_NOTE` text under the title.
 - Error messages no longer show the backend address; "Find" tab removed.
 - Starts on ZeroGPU Spaces (free accounts cannot pick CPU basic): an unused
@@ -953,6 +953,36 @@ cPouta NVMe VM is ready. Hand-over: `deploy/research-cloud/README.md`.
   `setup_vm.sh` uses it, keeps an existing Docker (docker.io conflicts
   with docker-ce) and stops if the disk is mounted elsewhere than the
   given mountpoint.
+
+### Audit before the full build (2026-12-24)
+
+**Fixed, build (`indexing.py`)**
+- With more than 1,000 sort jobs (`--cpus` x memory batches, e.g. 192 CPUs and
+  `--mem 300` above 107 GB of text) and a remainder over 1,000 bytes, the end of
+  the text was left out of the suffix array. Settings used so far had fewer jobs.
+- A build killed in step 1 and started again in the same directory continued from
+  half-written files and reported success with documents missing. Finished steps
+  are now recorded (`steps.json`), and `manifest.json` is written last. The Slurm
+  scripts build in an empty node-local directory and were not affected.
+- Files with an unsupported extension were skipped silently; now logged.
+  `.jsonl.gz` is accepted.
+- A bad record stops the build with its file and line.
+
+**Added, build**
+- `--source_root`, self-check of every shard, size check after the merge.
+- `scripts/test_build.py`.
+
+**Changed, queries**
+- `/query` `search` returns a random sample of all matches (`seed` for others).
+  Before, it was the first matches in alphabetical order of the text that follows.
+- `count` and `search` return `by_dataset`, and results a `dataset`.
+- A query with a NUL character is refused (it matched the end of each shard).
+- Datasets are named after the config entry that lists the shard.
+- Research Cloud deployment: containers run without root or capabilities, on a
+  read-only file system, with memory and log size limits. The API answers at
+  most `RATE_PER_MIN` queries a minute (429 above it).
+- The web page shows the total and random examples; `by_dataset` is in the API
+  only, not on the page yet.
 
 ### Not changed yet
 - `--cpus` stays 64 on exclusive 192-core genoa nodes; try 192 on a later

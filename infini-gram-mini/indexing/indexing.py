@@ -22,6 +22,7 @@ import logging
 import math
 import multiprocessing as mp
 import os
+import random
 import resource
 import shutil
 import socket
@@ -46,11 +47,13 @@ _SDSL_HEADER: int = 8
 _FEW_FILES_LIMIT: int = 50
 _READ_CHUNK: int = 1 << 24  # 16 MiB of decompressed data per read
 _PLAN_VERSION: int = 1
+_STEPS_FILE: str = "steps.json"  # finished steps of a shard still being built
 _PIECES_PER_TARGET: int = 2  # split big files into pieces of <= target / 2
 _SUPPORTED_EXTENSIONS: tuple[str, ...] = (
     ".parquet",
     ".jsonl",
     ".json.gz",
+    ".jsonl.gz",
     ".zst",
     ".zstd",
 )
@@ -98,8 +101,13 @@ def _parse_record(
     line: bytes | str, spec: RecordSpec, rel_path: str, linenum: int
 ) -> tuple[bytes, bytes]:
     """Parse one JSON record into a (data, meta) binary pair."""
-    record = _loads(line)
-    text = record.pop(spec.text_key)
+    try:
+        record = _loads(line)
+        text = record.pop(spec.text_key)
+        if not isinstance(text, str):
+            raise TypeError(f"{spec.text_key!r} is {type(text).__name__}, not a string")
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ValueError(f"Bad record in {rel_path}, line {linenum} (from 0): {exc!r}") from None
     # Byte 0 ends the index text and may occur only once (sdsl asserts it),
     # so NUL characters inside documents (e.g. in source code) are dropped.
     if "\x00" in text:
@@ -378,6 +386,19 @@ def _prepare_many(
     log.info("  many-files prepare done in %.1f s", time.time() - t0)
 
 
+def _steps_done(save_dir: str) -> list[str]:
+    """Steps that finished in save_dir (steps.json), in order."""
+    path = Path(save_dir) / _STEPS_FILE
+    return json.loads(path.read_text()) if path.exists() else []
+
+
+def _mark_done(save_dir: str, step: str) -> None:
+    path = Path(save_dir) / _STEPS_FILE
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps([*_steps_done(save_dir), step]))
+    os.replace(tmp, path)
+
+
 def prepare(
     files: list[tuple[str, int, int]],
     common_dir: str,
@@ -388,13 +409,8 @@ def prepare(
     cpus: int,
 ) -> None:
     """Write text_{data,meta}.sdsl and {data,meta}_offset to save_dir."""
-    save = Path(save_dir)
-    outputs = [
-        save / n
-        for n in ("text_data.sdsl", "data_offset", "text_meta.sdsl", "meta_offset")
-    ]
-    if all(p.exists() for p in outputs):
-        log.info("Step 1 (prepare): skipped -- outputs already exist.")
+    if "prepare" in _steps_done(save_dir):
+        log.info("Step 1 (prepare): skipped -- already done.")
         return
 
     strategy = "few-files" if len(files) <= _FEW_FILES_LIMIT else "many-files"
@@ -405,6 +421,7 @@ def prepare(
     else:
         _prepare_many(files, common_dir, save_dir, temp_dir, spec, cpus)
 
+    _mark_done(save_dir, "prepare")
     log.info("Step 1 (prepare): done.")
 
 
@@ -499,17 +516,16 @@ def build_sa_bwt(
 ) -> dict | None:
     """Build the suffix array and BWT for corpus mode ('data' or 'meta').
 
-    Steps 2.1-2.3 (rust_indexing) are skipped if the outputs already exist;
-    step 2.4 (repair) always runs, as it is idempotent. Returns repair stats.
+    Steps 2.1-2.3 (rust_indexing) are skipped if they finished before; step 2.4
+    (repair) always runs, as it is idempotent. Returns repair stats.
     """
-    save = Path(save_dir)
-    if (save / f"sa_{mode}.sdsl").exists() and (save / f"bwt_{mode}.sdsl").exists():
-        log.info(
-            "Step 2 (build_sa_bwt / %s): 2.1-2.3 skipped -- outputs already exist.",
-            mode,
-        )
+    if f"sa_bwt_{mode}" in _steps_done(save_dir):
+        log.info("Step 2 (build_sa_bwt / %s): 2.1-2.3 skipped -- already done.", mode)
     else:
+        for name in (f"sa_{mode}.sdsl", f"bwt_{mode}.sdsl"):
+            (Path(save_dir) / name).unlink(missing_ok=True)
         _sa_bwt_rust(save_dir, temp_dir, mem_gib, cpus, mode)
+        _mark_done(save_dir, f"sa_bwt_{mode}")
     t0 = time.time()
     stats = repair_sa(save_dir, cpus, mode)
     log.info("Step 2 (build_sa_bwt / %s): repair done in %.1f s", mode, time.time() - t0)
@@ -558,7 +574,13 @@ def _sa_bwt_rust(
         procs = []
         for i in range(batch_start, min(batch_start + cpus, total_jobs)):
             s = _SDSL_HEADER + i * chunk
-            e = _SDSL_HEADER + min((i + 1) * chunk + _SA_MIN_CHUNK, ds_size)
+            # The last job takes the remainder of the division too: it can exceed
+            # the _SA_MIN_CHUNK overlap when there are more than 1,000 jobs.
+            e = _SDSL_HEADER + (
+                ds_size
+                if i == total_jobs - 1
+                else min((i + 1) * chunk + _SA_MIN_CHUNK, ds_size)
+            )
             procs.append(
                 subprocess.Popen(
                     [
@@ -629,6 +651,12 @@ def _sa_bwt_rust(
             cpus,
             _SA_MIN_CHUNK,
         )
+    # One SA entry and one BWT byte per text byte; anything else means lost
+    # positions or a cut-off write (rust_indexing ignores errors on its last flush).
+    for out_dir, want in ((merged_dir, ds_size * ratio), (bwt_dir, ds_size)):
+        have = sum(f.stat().st_size for f in out_dir.iterdir())
+        if have != want:
+            raise RuntimeError(f"merge wrote {have} bytes to {out_dir}, expected {want}")
     shutil.rmtree(parts_dir)
     log.info("  2.2 merge: done in %.1f s", time.time() - t_step)
 
@@ -686,10 +714,6 @@ def fm_sampling() -> dict[str, int]:
 
 def build_fm_index(save_dir: str, cpus: int) -> None:
     """Compress the suffix array and BWT into FM-index files via the C++ binary."""
-    save = Path(save_dir)
-    if (save / "data.fm9").exists() and (save / "meta.fm9").exists():
-        log.info("Step 3 (build_fm_index): skipped -- outputs already exist.")
-        return
 
     binary = cpp_indexing_binary()
     log.info("Step 3 (build_fm_index): starting %s with %d thread(s) ...", binary, cpus)
@@ -727,7 +751,9 @@ def collect_input_files(data_dirs: list[str]) -> list[tuple[str, int]]:
             elif os.path.isdir(path):
                 for root, _, fnames in os.walk(path):
                     for fname in sorted(fnames):
-                        if fname.endswith(_SUPPORTED_EXTENSIONS):
+                        if not fname.endswith(_SUPPORTED_EXTENSIONS):
+                            log.warning("NOT indexed (unsupported type): %s", os.path.join(root, fname))
+                        else:
                             fpath = os.path.join(root, fname)
                             results.append((fpath, os.path.getsize(fpath)))
             else:
@@ -858,6 +884,77 @@ def load_or_make_plan(
 # ---------------------------------------------------------------------------
 
 
+def _take_samples(save_dir: str, n: int = 200) -> list[dict]:
+    """Random documents (a passage and the metadata line) from the step-1 files."""
+    save = Path(save_dir)
+    off = {m: np.memmap(save / f"{m}_offset", dtype="<u8", mode="r") for m in ("data", "meta")}
+    docs = len(off["data"])
+    rng = random.Random(0)
+    out = []
+    with open(save / "text_data.sdsl", "rb") as data, open(save / "text_meta.sdsl", "rb") as meta:
+        end = {
+            m: int.from_bytes(f.read(_SDSL_HEADER), "little") // 8 - 1
+            for m, f in (("data", data), ("meta", meta))
+        }
+
+        def span(mode: str, i: int) -> tuple[int, int]:
+            return int(off[mode][i]), int(off[mode][i + 1]) if i + 1 < docs else end[mode]
+
+        for i in [docs - 1, *rng.sample(range(docs), min(n, docs))]:
+            a, b = span("data", i)
+            a += 1  # document separator
+            if b - a < 1:
+                continue
+            start = max(a, rng.randrange(a, b) - 500)
+            data.seek(_SDSL_HEADER + start)
+            passage = data.read(min(b, start + 1500) - start)
+            while passage and passage[0] & 0xC0 == 0x80:  # start on a whole character
+                passage, start = passage[1:], start + 1
+            a, b = span("meta", i)
+            meta.seek(_SDSL_HEADER + a)
+            out.append({
+                "doc": i,
+                "text": passage.decode("utf-8", "ignore"),
+                "meta": meta.read(b - a).decode().rstrip("\n"),
+            })
+    return out
+
+
+def self_check(save_dir: str, samples: list[dict]) -> dict | None:
+    """Search the finished shard for sampled passages; raise if any answer is wrong.
+
+    Every passage must be found, and one of its occurrences must be in the
+    document it came from, with that document's metadata. Passages with many
+    copies are checked on their first 200 occurrences only.
+    """
+    try:
+        from engine.src.engine import InfiniGramMiniEngine
+    except ImportError:
+        log.warning("Self-check skipped: query engine not available here.")
+        return None
+    engine = InfiniGramMiniEngine([save_dir], load_to_ram=False, get_metadata=True)
+    traced = 0
+    for s in samples:
+        size = len(s["text"].encode())
+        lo, hi = engine.find(s["text"])["segment_by_shard"][0]
+        if lo >= hi:
+            raise RuntimeError(f"Self-check: passage of document {s['doc']} not found")
+        for rank in range(lo, min(hi, lo + 200)):
+            d = engine.get_doc_by_rank(0, rank, size, 0)
+            if d["text"] != s["text"]:
+                raise RuntimeError(f"Self-check: wrong text at rank {rank}")
+            if d["doc_ix"] == s["doc"]:
+                if d["metadata"] != s["meta"]:
+                    raise RuntimeError(f"Self-check: wrong metadata for document {s['doc']}")
+                traced += 1
+                break
+        else:
+            if hi - lo <= 200:
+                raise RuntimeError(f"Self-check: document {s['doc']} not among its matches")
+    log.info("Self-check: %d passages found, %d traced to their document.", len(samples), traced)
+    return {"passages": len(samples), "traced": traced}
+
+
 def write_manifest(
     save_dir: str,
     shard_id: int,
@@ -866,6 +963,7 @@ def write_manifest(
     timings: dict[str, float],
     cpus: int,
     sa_repair: dict | None = None,
+    self_check: dict | None = None,
 ) -> None:
     """Record what went into a shard and how it was built (manifest.json)."""
     save = Path(save_dir)
@@ -882,13 +980,17 @@ def write_manifest(
         "cpp_indexing": cpp_indexing_binary(),
         "fm_sampling": fm_sampling(),
         "sa_repair": sa_repair,
+        "self_check": self_check,
         "threads": cpus,
         "timings_s": {k: round(v, 1) for k, v in timings.items()},
         "files": {
             p.name: p.stat().st_size for p in sorted(save.iterdir()) if p.is_file()
         },
     }
-    (save / "manifest.json").write_text(json.dumps(manifest, indent=1))
+    # Written last and atomically: a shard is complete when manifest.json exists.
+    tmp = save / "manifest.json.tmp"
+    tmp.write_text(json.dumps(manifest, indent=1))
+    os.replace(tmp, save / "manifest.json")
 
 
 def index_shard(
@@ -901,6 +1003,14 @@ def index_shard(
     args: argparse.Namespace,
 ) -> None:
     """Run the full three-step indexing pipeline for a single shard."""
+    # Step 3 deletes its inputs as it goes, so a shard stopped there (or one with
+    # files but no record of finished steps) starts over.
+    if os.path.isdir(save_dir) and (
+        "fm_index_started" in _steps_done(save_dir) or not _steps_done(save_dir)
+    ):
+        if os.listdir(save_dir):
+            log.warning("Shard %02d: unfinished build found, starting over.", shard_id)
+        shutil.rmtree(save_dir)
     Path(save_dir).mkdir(parents=True, exist_ok=True)
     Path(temp_dir).mkdir(parents=True, exist_ok=True)
     timings: dict[str, float] = {}
@@ -923,11 +1033,18 @@ def index_shard(
         timings[f"sa_bwt_{mode}"] = time.time() - t
         if repair[mode] is not None:
             timings[f"sa_repair_{mode}"] = repair[mode]["total_s"]
+    samples = _take_samples(save_dir)
+    _mark_done(save_dir, "fm_index_started")
     t = time.time()
     build_fm_index(save_dir, args.cpus)
     timings["fm_index"] = time.time() - t
+    t = time.time()
+    checked = self_check(save_dir, samples)
+    timings["self_check"] = time.time() - t
+    (Path(save_dir) / _STEPS_FILE).unlink()
     write_manifest(
-        save_dir, shard_id, shard_files, spec, timings, args.cpus, sa_repair=repair
+        save_dir, shard_id, shard_files, spec, timings, args.cpus, sa_repair=repair,
+        self_check=checked,
     )
 
 
@@ -958,6 +1075,14 @@ def main() -> None:
         "--temp_dir",
         default=None,
         help="Scratch space for intermediate files (defaults to save_dir).",
+    )
+    parser.add_argument(
+        "--source_root",
+        default=None,
+        help="Directory that source paths in the metadata are relative to (default: "
+        "the deepest common directory). Set it to the collection root, so that a "
+        "result says hplt-3.0/release/nld_Latn/shard_0000.jsonl.zst and not only "
+        "shard_0000.jsonl.zst.",
     )
     parser.add_argument(
         "--num_shards",
@@ -1076,6 +1201,11 @@ def main() -> None:
     common_dir = os.path.commonpath([p for p, _ in all_files])
     if os.path.isfile(common_dir):
         common_dir = os.path.dirname(common_dir)
+    if args.source_root:
+        root = os.path.abspath(args.source_root)
+        if os.path.commonpath([root, os.path.abspath(common_dir)]) != root:
+            parser.error(f"--source_root {root} does not contain the input ({common_dir})")
+        common_dir = root
     log.info("Common source root: %s", common_dir)
 
     plan = load_or_make_plan(
@@ -1110,15 +1240,13 @@ def main() -> None:
             continue
         shard_save = os.path.join(args.save_dir, f"{sid:02d}")
         shard_temp = os.path.join(args.temp_dir, f"tmp_{sid:02d}")
-        if (Path(shard_save) / "data.fm9").exists() and (
-            Path(shard_save) / "meta.fm9"
-        ).exists():
+        if (Path(shard_save) / "manifest.json").exists():
             log.info("Shard %02d: already complete, skipping.", sid)
             continue
 
         log.info("Shard %02d: %d slice(s) -> %s", sid, len(shards[sid]), shard_save)
         index_shard(
-            sid, shards[sid], plan["common_dir"], shard_save, shard_temp, spec, args
+            sid, shards[sid], common_dir, shard_save, shard_temp, spec, args
         )
         shutil.rmtree(shard_temp, ignore_errors=True)
 
