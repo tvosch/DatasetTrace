@@ -48,6 +48,10 @@ _FEW_FILES_LIMIT: int = 50
 _READ_CHUNK: int = 1 << 24  # 16 MiB of decompressed data per read
 _PLAN_VERSION: int = 1
 _STEPS_FILE: str = "steps.json"  # finished steps of a shard still being built
+# All that a shard stopped during step 1 can contain.
+_STEP1_FILES: frozenset[str] = frozenset(
+    {"text_data.sdsl", "text_meta.sdsl", "data_offset", "meta_offset", "steps.tmp"}
+)
 _PIECES_PER_TARGET: int = 2  # split big files into pieces of <= target / 2
 _SUPPORTED_EXTENSIONS: tuple[str, ...] = (
     ".parquet",
@@ -1003,13 +1007,19 @@ def index_shard(
     args: argparse.Namespace,
 ) -> None:
     """Run the full three-step indexing pipeline for a single shard."""
-    # Step 3 deletes its inputs as it goes, so a shard stopped there (or one with
-    # files but no record of finished steps) starts over.
-    if os.path.isdir(save_dir) and (
-        "fm_index_started" in _steps_done(save_dir) or not _steps_done(save_dir)
-    ):
-        if os.listdir(save_dir):
-            log.warning("Shard %02d: unfinished build found, starting over.", shard_id)
+    # Step 3 deletes its inputs as it goes, so a shard stopped there starts over,
+    # and so does one stopped in step 1. Without steps.json, anything besides the
+    # files of step 1 may be a finished index (older or copied): never delete that.
+    steps = _steps_done(save_dir)
+    found = set(os.listdir(save_dir)) if os.path.isdir(save_dir) else set()
+    if not steps and (other := found - _STEP1_FILES):
+        raise RuntimeError(
+            f"Shard {shard_id:02d}: {save_dir} has no manifest.json or {_STEPS_FILE}, but "
+            f"contains {', '.join(sorted(other))}. It may be a finished index, so it is "
+            "not overwritten. Move or delete it, or use another --save_dir."
+        )
+    if found and (not steps or "fm_index_started" in steps):
+        log.warning("Shard %02d: unfinished build found, starting over.", shard_id)
         shutil.rmtree(save_dir)
     Path(save_dir).mkdir(parents=True, exist_ok=True)
     Path(temp_dir).mkdir(parents=True, exist_ok=True)

@@ -341,7 +341,8 @@ stored, which is the same for every language, and it cannot be changed after the
 A shard is complete when its `manifest.json` exists. Before writing it, the build searches the new
 shard for 200 random passages of its own input and stops on any wrong answer (`self_check` in the
 manifest; `null` means the query engine was not available and nothing was checked). A build that was
-killed continues after its last finished step. `scripts/test_build.py` compares small builds of
+killed continues after its last finished step. A shard directory with index files but no
+`manifest.json` stops the build; it is never deleted. `scripts/test_build.py` compares small builds of
 difficult data with a plain text scan; run it after changing the indexer or the engine.
 
 ### Tuning `--num_shards`

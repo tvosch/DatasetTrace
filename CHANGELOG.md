@@ -964,6 +964,8 @@ cPouta NVMe VM is ready. Hand-over: `deploy/research-cloud/README.md`.
   half-written files and reported success with documents missing. Finished steps
   are now recorded (`steps.json`), and `manifest.json` is written last. The Slurm
   scripts build in an empty node-local directory and were not affected.
+- A shard directory with index files but no `manifest.json` or `steps.json` (an
+  older or copied index) stops the build and is not deleted.
 - Files with an unsupported extension were skipped silently; now logged.
   `.jsonl.gz` is accepted.
 - A bad record stops the build with its file and line.
