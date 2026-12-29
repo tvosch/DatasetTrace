@@ -1,5 +1,5 @@
 ---
-title: OpenEuroLLM data search (prototype)
+title: OpenEuroLLM pretraining data search (prototype)
 emoji: 🔎
 colorFrom: blue
 colorTo: indigo
