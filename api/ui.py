@@ -65,39 +65,76 @@ PASSAGES = min(int(os.environ.get("PASSAGES", 10)), MAX_RESULTS)
 CONTEXT_BYTES = int(os.environ.get("CONTEXT_BYTES", 300))
 UI_NOTE = os.environ.get(
     "UI_NOTE",
-    "_Prototype: covers a sample of the collection (about 181 million "
-    "documents), so no match here does not mean the text is absent from the "
-    "full pretraining data. Our server does not store query text._",
+    "_Prototype: you can now search the English, Dutch, Czech and Swedish web "
+    "data from HPLT 4.0, complete per language (about 736 million documents). "
+    "The greyed-out datasets are coming later. Until then, no "
+    "match here does not mean the text is absent from the full pretraining "
+    "data. Our server does not store query text._",
 )
 
 TITLE = "OpenEuroLLM pretraining data search"
 INTRO = """
-Check whether a piece of text occurs word for word in the data used to pretrain
-[Prelude 9B](https://huggingface.co/openeurollm/prelude-base), the open
-European language model by [OpenEuroLLM](https://openeurollm.eu/).
-[About the pretraining data](https://github.com/OpenEuroLLM/training-data-collection/blob/main/baby/README.md)
+Check whether a piece of text occurs word for word in the pretraining data
+collected for the first flagship language models of
+[OpenEuroLLM](https://openeurollm.eu/).
+[About the pretraining data](https://github.com/OpenEuroLLM/training-data-collection/blob/main/flag/README.md)
 
-**What can I search for?** A name, a phrase, a sentence or a line of code, in
-any language. Matching is exact: capitals, spaces and punctuation count, and
+**What can I search for?** A name, a phrase or a sentence. Matching is exact: capitals, spaces and punctuation count, and
 parts of words match too.
 """
 FOOTER = (
     "Built on [infini-gram mini](https://infini-gram-mini.io/). Personal data "
-    "was masked in the pretraining data before indexing."
+    "was masked in the searchable datasets before indexing."
 )
 # Plain system fonts: nothing to download, and every script looks the same.
 FONT = ["system-ui", "-apple-system", "Segoe UI", "Roboto", "Arial", "sans-serif"]
 CSS = """
 #datasets .wrap { flex-direction: column; align-items: stretch; }
 #took { align-self: center; }
+/* Gradio cannot disable single choices, so grey them out here. */
+#datasets label:has(input[value^="soon:"]) { opacity: 0.5; pointer-events: none;
+    padding-top: 3px; padding-bottom: 3px; box-shadow: none; }
+@media (max-width: 640px) {
+    #datasets .wrap { flex-wrap: nowrap; max-height: 330px; overflow-y: auto; }
+    #datasets label { flex-shrink: 0; }
+}
 """
+# Shown greyed out below the searchable datasets, which come from the backend.
+# Remove a line when its index is added to the backend's api_config.json. The
+# list follows the index build plan, so it says what a dataset leaves out.
+COMING = [
+    "HPLT 4.0, 33 more languages",
+    "FinePDFs 1.0.0 (without English)",
+    "FinePDFs-Edu 1.0.0",
+    "FineWiki 0.0.0",
+    "Nemotron-CC Opus 1.1",
+    "Nemotron-CC Tower+ 0.1",
+    "DCLM 1.0",
+    "Nemotron-CC 1.0 (without medium quality)",
+    "FinePhrase 0.0.0",
+    "MixtureVitae 1.0",
+    "Nemotron-MIND 0.0",
+    "Nemotron Pretraining Specialized 1.0",
+    "Nemotron Pretraining Specialized 1.1",
+    "Common Pile StackV2 0.1",
+    "Common Pile StackV2 Edu 0.1",
+    "StarCoder 0.0.0",
+    "SwallowCode 2.0",
+    "SwallowMath 2.0",
+    "FineMath 0.0.0",
+    "OpenWebMath 0.0.0",
+    "MegaMath 0.0.0",
+    "Dolmino Mix 100B 1125",
+    "FineOpus Filtered 0.4",
+    "DocHPLT 3.1",
+    "AgentTrove 0.0",
+]
+SOON = "soon:"  # marks the value of a greyed-out choice, also used in the CSS
 EXAMPLES = [
-    "in de afgelopen jaren",
     "the United States",
-    "της Ελλάδας",
-    "в Україні",
-    "en el año",
-    "def __init__(self",
+    "in de afgelopen jaren",
+    "v posledních letech",
+    "under de senaste åren",
 ]
 
 # ---------------------------------------------------------------------------
@@ -268,6 +305,9 @@ def run_search(
     if not index:
         yield _message("Please select a dataset."), False
         return
+    if index.startswith(SOON):
+        yield _message("This dataset is not searchable yet."), False
+        return
 
     body = {"index": index, "query": query}
     data, _ = _post(api_url, {**body, "query_type": "count"})
@@ -308,6 +348,11 @@ def run_search(
 # ---------------------------------------------------------------------------
 
 
+def _choices(index_names: list[str]) -> list[tuple[str, str]]:
+    """Radio choices: the searchable datasets, then the greyed-out ones."""
+    return [(n, n) for n in index_names] + [(n, SOON + n) for n in COMING]
+
+
 def build_ui(api_url: str, index_names: list[str]) -> gr.Blocks:
     """Construct the Gradio interface."""
     default_index = index_names[0] if index_names else None
@@ -338,7 +383,7 @@ def build_ui(api_url: str, index_names: list[str]) -> gr.Blocks:
     def refresh_indexes():
         # The backend may have been down when the page started.
         names = _get_indexes(api_url) or index_names
-        return gr.Radio(choices=names, value=names[0] if names else None)
+        return gr.Radio(choices=_choices(names), value=names[0] if names else None)
 
     with gr.Blocks(title=TITLE) as demo:
         gr.Markdown(f"# {TITLE}\n{INTRO}")
@@ -349,9 +394,10 @@ def build_ui(api_url: str, index_names: list[str]) -> gr.Blocks:
             with gr.Column(scale=1, min_width=240):
                 # The backend lists "All" first
                 index_dd = gr.Radio(
-                    choices=index_names,
+                    choices=_choices(index_names),
                     value=default_index,
                     label="Search in",
+                    info="Greyed-out datasets are coming later.",
                     elem_id="datasets",
                 )
 

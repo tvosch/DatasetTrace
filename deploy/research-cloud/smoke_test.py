@@ -21,14 +21,12 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-# One phrase per language/source in baby-mix9.
+# One phrase per language in the index (HPLT 4.0).
 QUERIES = [
-    "in de afgelopen jaren",  # Dutch (HPLT 3.0)
-    "the United States",  # English (DCLM, Nemotron-CC)
-    "def __init__(self",  # code (StarCoder)
-    "της Ελλάδας",  # Greek (HPLT 3.0)
-    "в Україні",  # Ukrainian (HPLT 3.0)
-    "en el año",  # Spanish (FinePDFs)
+    "the United States",  # English
+    "in de afgelopen jaren",  # Dutch
+    "v posledních letech",  # Czech
+    "under de senaste åren",  # Swedish
 ]
 
 
@@ -95,7 +93,7 @@ def main() -> int:
         ok &= s1 == 200 and s2 == 200
 
     # Many results per language: context is cut by bytes, which must not break
-    # characters of more than one byte (Greek, Ukrainian).
+    # characters of more than one byte (Czech, Swedish).
     print(f"\n{'search':<24} {'results':>12} {'errors':>8} {'s':>8}")
     for q in QUERIES:
         s, b, t = call(

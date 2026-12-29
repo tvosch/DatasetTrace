@@ -12,6 +12,11 @@ license: apache-2.0
 short_description: Exact-match search over OpenEuroLLM pretraining data
 ---
 
-Prototype of an exact-match search over part of the OpenEuroLLM pretraining data (a sample of the PII-masked baby release): type a piece of text and see how often, and where, it occurs verbatim. Built on infini-gram-mini (FM-index).
+Prototype of an exact-match search over part of the OpenEuroLLM pretraining
+data (HPLT 4.0 web data in English, Dutch, Czech and Swedish, from the
+PII-masked flag release): type a piece of text and see how often, and where, it
+occurs verbatim. Built on infini-gram-mini (FM-index).
+
+Datasets that are not searchable yet are shown greyed out.
 
 Queries are sent to our server, which does not store query text.

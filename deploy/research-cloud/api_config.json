@@ -1,10 +1,17 @@
 [
-    {"name": "All", "index_dirs": "/index", "load_to_ram": false, "get_metadata": true},
-    {"name": "HPLT 3.0 (Dutch)", "index_dirs": ["/index/00"], "load_to_ram": false, "get_metadata": true},
-    {"name": "HPLT 3.0 (Greek)", "index_dirs": ["/index/03", "/index/04"], "load_to_ram": false, "get_metadata": true},
-    {"name": "HPLT 3.0 (Ukrainian)", "index_dirs": ["/index/05", "/index/06"], "load_to_ram": false, "get_metadata": true},
-    {"name": "DCLM (English)", "index_dirs": ["/index/01"], "load_to_ram": false, "get_metadata": true},
-    {"name": "Nemotron-CC (English)", "index_dirs": ["/index/07"], "load_to_ram": false, "get_metadata": true},
-    {"name": "FinePDFs (Spanish)", "index_dirs": ["/index/08"], "load_to_ram": false, "get_metadata": true},
-    {"name": "StarCoder (code)", "index_dirs": ["/index/02"], "load_to_ram": false, "get_metadata": true}
+    {"name": "All four languages",
+     "index_dirs": "/index",
+     "load_to_ram": false, "get_metadata": true},
+    {"name": "HPLT 4.0 English",
+     "index_dirs": ["/index/hplt-4.0-012.0", "/index/hplt-4.0-013.0", "/index/hplt-4.0-013.1", "/index/hplt-4.0-013.2", "/index/hplt-4.0-014.0", "/index/hplt-4.0-014.1", "/index/hplt-4.0-014.2", "/index/hplt-4.0-015.0", "/index/hplt-4.0-015.1", "/index/hplt-4.0-015.2", "/index/hplt-4.0-015.3", "/index/hplt-4.0-016.0", "/index/hplt-4.0-016.1", "/index/hplt-4.0-017.0", "/index/hplt-4.0-017.1", "/index/hplt-4.0-018.0", "/index/hplt-4.0-018.1", "/index/hplt-4.0-018.2"],
+     "load_to_ram": false, "get_metadata": true},
+    {"name": "HPLT 4.0 Dutch",
+     "index_dirs": ["/index/hplt-4.0-031.0", "/index/hplt-4.0-031.1", "/index/hplt-4.0-032.0", "/index/hplt-4.0-032-bylang.0"],
+     "load_to_ram": false, "get_metadata": true},
+    {"name": "HPLT 4.0 Czech",
+     "index_dirs": ["/index/hplt-4.0-003.0", "/index/hplt-4.0-003.1", "/index/hplt-4.0-003.2", "/index/hplt-4.0-004.0"],
+     "load_to_ram": false, "get_metadata": true},
+    {"name": "HPLT 4.0 Swedish",
+     "index_dirs": ["/index/hplt-4.0-046.0", "/index/hplt-4.0-046.1"],
+     "load_to_ram": false, "get_metadata": true}
 ]

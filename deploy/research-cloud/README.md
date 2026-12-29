@@ -7,20 +7,24 @@ cPouta VM with local NVMe, and only the Space's `API_URL` changes then.
 ```
 browser ──▶ HF Space (space/, = api/ui.py) ──HTTPS + token──▶ this VM
             Caddy (HTTPS) ──▶ api (gunicorn + api_server.py)
-            ──▶ index baby-mix9 on /mnt/scratch (read-only, mmapped)
+            ──▶ index hplt-4.0 on /mnt/scratch (read-only, mmapped)
 ```
 
-**Index:** `baby-mix9`, 9 shards, 297 GB, built only from the public,
-PII-masked OpenEuroLLM baby release: HPLT 3.0 nld/ell/ukr, DCLM, StarCoder,
-Nemotron-CC medium, FinePDFs spa. Never serve the HPLT3 Dutch `v2`/`big4`
-indexes here: they are built from unmasked source data.
+**Index:** HPLT 4.0 English, Dutch, Czech and Swedish from `flag-mix-v1`, 28
+shards, 1.27 TB, about 736 million documents. Built only from the public,
+PII-masked OpenEuroLLM flag release; every HPLT 4.0 release file of these
+languages is included.
+Never serve the HPLT3 Dutch `v2`/`big4` indexes here: they are built from
+unmasked source data. The earlier pilot index `baby-mix9` (297 GB) can still be
+fetched with `download_babymix.sh`; it needs its own `api_config.json` (see git
+history).
 
 ## 0. Before you start
 
 - Ubuntu 24.04 VM, ~8 vCPUs, as much RAM as possible (the index is read from
   disk on demand; what was read once stays in RAM, so repeat queries are
   fast).
-- 350 GB free on the disk for the index (`/mnt/scratch` has 710 GB free).
+- 1.3 TB free on the disk for the index (`/mnt/scratch` has 1.4 TB).
 - Docker with the compose plugin (`docker compose version`).
 
 ```bash
@@ -45,23 +49,19 @@ runs the same measurement.
 
 ## 2. Copy the index (from LUMI-O)
 
-The durable copy is on LUMI-O (project 465002530). The Snellius copy in
-`/scratch-shared` may be purged any day.
+The durable copy is on LUMI-O (project 465002530). It holds the whole
+`flag-mix-v1` build; this VM only has room for part of it.
 
 ```bash
-bash deploy/research-cloud/download_babymix.sh     # from the repo root
+bash deploy/research-cloud/download_hplt4.sh     # from the repo root
 ```
 
-It downloads 297 GB to `/mnt/scratch/index/baby-mix9` (45 files, shards `00`
-... `08`) and checks every file against LUMI-O. Complete files are skipped,
+It downloads 1.27 TB to `/mnt/scratch/index/hplt-4.0` (140 files, one folder
+per shard) and compares each file's MD5 with LUMI-O. Complete files are skipped,
 so it can be run again. It asks for an access key: make one for project
 465002530 at https://auth.lumidata.eu. The key can read, overwrite and
 **delete** every bucket of the project. The script does not save it; delete
 it at the same page when the copy is done.
-
-Alternative without a LUMI-O key, while the Snellius copy still exists (run
-on Snellius; `-L` because `baby-mix9` there is symlinks):
-`rsync -aL --info=progress2 /scratch-shared/$USER/indexes/baby-mix9/ USER@VM:/mnt/scratch/index/baby-mix9/`
 
 ## 3. Start the API
 
@@ -69,10 +69,10 @@ on Snellius; `-L` because `baby-mix9` there is symlinks):
 cd deploy/research-cloud
 cp env.example .env && chmod 600 .env
 sed -i "s/^API_TOKEN=.*/API_TOKEN=$(openssl rand -hex 32)/" .env
-# check INDEX_DIR in .env (default /mnt/scratch/index/baby-mix9)
+# check INDEX_DIR in .env (default /mnt/scratch/index/hplt-4.0)
 docker compose build api          # ~10-15 min, again after code changes
 docker compose up -d api
-docker compose logs -f api        # wait for: Loaded index "All" (9 shard(s)) and 7 datasets
+docker compose logs -f api        # wait for: Loaded index "All four languages" (28 shard(s)) and 4 languages
 python3 smoke_test.py             # health, 401 without token, counts, one search
 ```
 
