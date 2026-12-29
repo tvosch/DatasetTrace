@@ -8,13 +8,14 @@
 # Settings come from .env (copy env.example).
 name: igm
 
-# For every service: no root, no Linux capabilities, read-only file system, and
-# logs kept to 50 MB.
+# For every service: no root, no Linux capabilities, read-only file system, no
+# memory dumps, and logs kept to 50 MB.
 x-hardened: &hardened
   read_only: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
   pids_limit: 512
+  ulimits: {core: 0}  # no memory dumps on disk: they can hold queries and the token
   logging:
     driver: json-file
     options: {max-size: "10m", max-file: "5"}
@@ -28,6 +29,9 @@ services:
     <<: *hardened
     user: "65534:65534"  # nobody; the index and api/ must be readable by everyone
     mem_limit: ${API_MEM_LIMIT:-160g}
+    # A search uses up to 11 threads per passage: 4 searches of 20 passages need
+    # about 900. At the limit the engine cannot start a thread and crashes.
+    pids_limit: 2048
     tmpfs: [/tmp]
     environment:
       - PYTHONDONTWRITEBYTECODE=1

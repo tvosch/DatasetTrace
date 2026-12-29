@@ -40,6 +40,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 
 try:
     import spaces  # only on Hugging Face ZeroGPU Spaces
@@ -67,6 +68,8 @@ UI_NOTE = os.environ.get(
     "UI_NOTE",
     "_Prototype: you can now search the English, Dutch, Czech and Swedish web "
     "data from HPLT 4.0, complete per language (about 736 million documents). "
+    "Many Dutch, Czech and Swedish documents are in this data up to four "
+    "times, and the counts include those copies. "
     "The greyed-out datasets are coming later. Until then, no "
     "match here does not mean the text is absent from the full pretraining "
     "data. Our server does not store query text._",
@@ -91,6 +94,7 @@ FONT = ["system-ui", "-apple-system", "Segoe UI", "Roboto", "Arial", "sans-serif
 CSS = """
 #datasets .wrap { flex-direction: column; align-items: stretch; }
 #took { align-self: center; }
+#status p { margin: 0; }
 /* Gradio cannot disable single choices, so grey them out here. */
 #datasets label:has(input[value^="soon:"]) { opacity: 0.5; pointer-events: none;
     padding-top: 3px; padding-bottom: 3px; box-shadow: none; }
@@ -184,6 +188,10 @@ def _rate_limited(request) -> bool:
     return False
 
 
+CONNECT_TIMEOUT = 5  # seconds; a server that is switched off does not answer at all
+STATUS_SECONDS = 20  # how often an open page checks that search is up
+STATUS_MAX_AGE = 10  # seconds; less than STATUS_SECONDS, or a check can be skipped
+_OFFLINE = "Search is offline right now. Please try again later."
 _SLOW_DOWN = "Too many queries from your address; please wait a minute."
 
 
@@ -191,13 +199,16 @@ def _post(api_url: str, payload: dict, timeout: int = 60) -> tuple[dict, int]:
     """POST *payload* to the API and return (response_dict, http_status)."""
     try:
         r = requests.post(
-            f"{api_url}/query", json=payload, headers=_headers(), timeout=timeout
+            f"{api_url}/query", json=payload, headers=_headers(),
+            timeout=(CONNECT_TIMEOUT, timeout),
         )
+        if r.status_code in (502, 504):  # the proxy runs, the API behind it does not
+            return {"error": _OFFLINE}, 503
         return r.json(), r.status_code
+    except requests.exceptions.ConnectionError:  # includes a connect timeout
+        return {"error": _OFFLINE}, 503
     except requests.exceptions.Timeout:
         return {"error": "Request timed out. The server may be busy."}, 504
-    except requests.exceptions.ConnectionError:
-        return {"error": "The search server is not reachable right now."}, 503
     except Exception as exc:
         # Log only: the message can contain the backend address.
         print(f"Query failed: {exc}")
@@ -205,12 +216,39 @@ def _post(api_url: str, payload: dict, timeout: int = 60) -> tuple[dict, int]:
 
 
 def _get_indexes(api_url: str) -> list[str]:
-    """Fetch the list of available index names from the API."""
+    """Fetch the list of available index names from the API ([] if it is down)."""
     try:
-        r = requests.get(f"{api_url}/indexes", headers=_headers(), timeout=10)
-        return r.json().get("indexes", [])
+        r = requests.get(
+            f"{api_url}/indexes", headers=_headers(), timeout=(CONNECT_TIMEOUT, 10)
+        )
+        return r.json().get("indexes", []) if r.ok else []
     except Exception:
         return []
+
+
+# Last answer of the backend, shared by all visitors: however many pages are
+# open, it is asked at most once per STATUS_MAX_AGE.
+_status: dict = {"at": None, "names": []}
+_status_lock = threading.Lock()
+
+
+def _live_indexes(api_url: str) -> list[str]:
+    """Index names, at most STATUS_MAX_AGE old; [] means search is down."""
+    with _status_lock:
+        now = time.monotonic()
+        if _status["at"] is None or now - _status["at"] >= STATUS_MAX_AGE:
+            _status["names"] = _get_indexes(api_url)
+            _status["at"] = time.monotonic()
+        return _status["names"]
+
+
+def _status_html(up: bool) -> str:
+    color, text = (
+        ("#16a34a", "Search is online") if up
+        else ("#dc2626", "Search is offline. Our server is down or restarting; "
+              "this page checks again by itself.")
+    )
+    return f'<p><span style="color:{color};">●</span> {text}</p>'
 
 
 # ---------------------------------------------------------------------------
@@ -289,6 +327,22 @@ def _message(text: str) -> str:
     return f"<p>{_html.escape(text)}</p>"
 
 
+def _clean(query: str) -> str:
+    """Undo invisible differences from pasting: line breaks around the text,
+    Windows line breaks, and letters stored as letter + separate accent."""
+    return unicodedata.normalize("NFC", query.replace("\r\n", "\n").strip("\n"))
+
+
+def _quote_hint(query: str) -> str:
+    """Web text mixes straight and curly quotes; a search finds only the one typed."""
+    if not re.search("['\"\u2018\u2019\u201c\u201d]", query):
+        return ""
+    return _message(
+        "Tip: straight quotes (' \") and curly quotes (\u2019 \u201c \u201d) are different "
+        "characters. Try the other kind too."
+    )
+
+
 def run_search(
     api_url: str,
     index: str,
@@ -309,6 +363,8 @@ def run_search(
         yield _message("This dataset is not searchable yet."), False
         return
 
+    query = _clean(query)
+    hint = _quote_hint(query)
     body = {"index": index, "query": query}
     data, _ = _post(api_url, {**body, "query_type": "count"})
     if "error" in data:
@@ -316,10 +372,10 @@ def run_search(
         return
     count = data.get("count", 0)
     if not count:
-        yield _message("No matches found."), False
+        yield _message("No matches found.") + hint, False
         return
     noun = "match" if count == 1 else "matches"
-    total = f"<p style='font-size:18px;'><strong>{count:,}</strong> {noun}</p>"
+    total = f"<p style='font-size:18px;'><strong>{count:,}</strong> {noun}</p>" + hint
     yield total + _message("Loading passages…"), False
 
     data, _ = _post(
@@ -380,15 +436,20 @@ def build_ui(api_url: str, index_names: list[str]) -> gr.Blocks:
         *_, (html, more) = run_search(api_url, *last, MAX_RESULTS)
         return html, gr.Button(visible=more), _took(t0)
 
-    def refresh_indexes():
-        # The backend may have been down when the page started.
-        names = _get_indexes(api_url) or index_names
-        return gr.Radio(choices=_choices(names), value=names[0] if names else None)
+    def refresh(shown, selected):
+        """Status line, and the dataset list if it changed since *shown*."""
+        names = _live_indexes(api_url)
+        if not names or names == shown:  # down: keep the list as it is
+            return _status_html(bool(names)), gr.skip(), gr.skip()
+        value = selected if selected in names else names[0]
+        return _status_html(True), gr.Radio(choices=_choices(names), value=value), names
 
     with gr.Blocks(title=TITLE) as demo:
         gr.Markdown(f"# {TITLE}\n{INTRO}")
         if UI_NOTE:
             gr.Markdown(UI_NOTE)
+        status = gr.HTML(elem_id="status")
+        shown_indexes = gr.State(index_names)
 
         with gr.Row():
             with gr.Column(scale=1, min_width=240):
@@ -424,7 +485,16 @@ def build_ui(api_url: str, index_names: list[str]) -> gr.Blocks:
                 )
 
         gr.Markdown(FOOTER)
-        demo.load(fn=refresh_indexes, outputs=index_dd)
+        # On opening the page, then every STATUS_SECONDS. Not through the queue,
+        # so waiting searches do not hold it up.
+        for event in (demo.load, gr.Timer(STATUS_SECONDS).tick):
+            event(
+                fn=refresh,
+                inputs=[shown_indexes, index_dd],
+                outputs=[status, index_dd, shown_indexes],
+                queue=False,
+                show_progress="hidden",
+            )
 
     return demo
 
