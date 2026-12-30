@@ -404,11 +404,13 @@ other values, and `manifest.json` records them (`fm_sampling`). Indexes from bef
 `rust_indexing` sorts suffixes by their first 1,000 bytes only, so suffixes that share more
 (repeated boilerplate, duplicated documents; 2-10% of rows in HPLT3) came out in arbitrary
 order, and the FM-index returned wrong text for them. Step 2.4 runs `cpp/sa_repair`, which
-re-sorts those rows by full comparison and fixes their BWT bytes in place. It is logged as
-`2.4 sa_repair` and its counts (plus CPU time, page faults and time per group size, under
-`profile`) are saved in `manifest.json` under `sa_repair`. It uses every core the job may use,
-not just `--cpus`, and works through the suffix array front to back: about 8 min for a 38 GB
-shard on 192 cores. `scripts/bench/profile_sa_repair.sh` profiles it on one shard. Indexes built
+puts those rows in full suffix order and fixes their BWT bytes in place. It sorts about 1 in 128
+text positions (anchors) and looks up the order of all other rows from them, so long repeats cost
+little extra time. At the end it checks every row, and stops the build if the order is still wrong. It
+is logged as `2.4 sa_repair`; its counts and timings are saved in `manifest.json` under
+`sa_repair`. It uses every core the job may use, not just `--cpus`: 14 min for 61 GB of chat logs,
+26 min for 121 GB of MegaMath and 24 min for the biggest shard so far (159 GB), on 192 cores. `scripts/bench/test_sa_repair.py`
+tests it on small texts. `scripts/bench/profile_sa_repair.sh` profiles it on one shard. Indexes built
 before this step (all builds up to 2026-12-04) have the problem; rebuild them.
 `INFINIGRAM_SA_REPAIR=/path` selects another binary; `INFINIGRAM_SA_REPAIR=off` skips the step
 (tests only). `scripts/bench/check_sa.cpp` proves a suffix array and BWT are exact.

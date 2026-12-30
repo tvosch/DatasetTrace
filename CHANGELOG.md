@@ -986,6 +986,103 @@ cPouta NVMe VM is ready. Hand-over: `deploy/research-cloud/README.md`.
 - The web page shows the total and random examples; `by_dataset` is in the API
   only, not on the page yet.
 
+### Full index build of flag, prepared (2026-12-28)
+
+**Added** `scripts/full/` (`README.md`): builds a whole collection without shared scratch. One job
+per unit (files of one dataset, up to ~170 GB of text, or one bigger file): download from LUMI-O to
+the node's disk, build, self-check, copy to LUMI-O. Submitting again continues where it stopped.
+Plan for `flag`: 285 units, ~69 TB of text, ~280,000 SBU, ~21 TB of index. Only a trial of 4 units was submitted.
+`MIX=FILE` (`plan_units.py --mix`) builds only the files of a training mix, given as a Megatron data
+list; it stops if a file of the mix is not in the bucket. Plan for the `flag` training mix: 452 files,
+253 units, ~54 TB of text, ~220,000 SBU, ~18 TB of index.
+`ALSO=NAME=FILE` (`--also`) keeps the files of a second mix in shards of their own, marked in
+`units.json`: 278 of the 452 files (89% of the bytes) were also used by `baby` (Prelude 9B).
+All 452 files on LUMI-O have the file count and size recorded in the collection's `counts/`.
+Shards are now up to 180 GB of text (was 140), so a big DCLM file is one shard and read once less.
+
+**Changed, build (`indexing.py`)**
+- `--meta_keys metadata.url` keeps a field from inside `metadata` (code datasets have their URL and
+  repository there).
+- `make_plan` takes known line counts, so big files are not read an extra time.
+
+**Changed, suffix-array repair (`cpp/sa_repair.cpp`)**
+- A very large group of rows that share >= 1000 bytes is now sorted by all threads together, and
+  long runs of one byte are skipped in the comparison. Wikipedia tables padded with spaces gave one
+  group of 2.1 billion rows, which one thread was still sorting after almost 2 hours; the new version
+  repaired that 99 GB shard in 21 minutes (most small groups were already sorted in that test).
+- Groups can have more than 2^32 rows.
+- Checked: 75 synthetic texts, and on the Wikipedia shard 50 million random neighbouring rows in
+  order and no row lost. The container still has the old version; set `INFINIGRAM_SA_REPAIR=/path`
+  (in the run's `job.env`) to use a new binary without rebuilding it.
+
+**Fixed, suffix-array repair far too slow on long repeats (`cpp/sa_repair.cpp`, 2026-12-29)**
+- Every comparison read the whole repeated passage again, so a repeat of L bytes cost about L^2
+  work. AgentTrove (chat logs that repeat the conversation so far) was below 1% after 4 hours, and
+  MegaMath 000 at 6.5% after 6.5 hours, so neither could finish within the job's 48 hours.
+- It now sorts only about 1 in 128 positions, chosen by a hash of the text around them, by prefix
+  doubling, and orders all other rows by the rank of their first such position.
+- It checks every row at the end (each row must lead to the row of the byte before it, and the BWT
+  bytes must match the text) and exits with an error if one is wrong. The old version had no check.
+- The two shards on 192 cores, on copies of the job's files: 61 GB in 14 minutes, 121 GB in 26
+  minutes, all rows correct. 898 GB resident at 121 GB of text (mostly the mapped files). In
+  the full build it repaired shards of up to 159 GB of text (24 minutes), all rows correct.
+- Checked: 3,516 small difficult cases against an independent exact suffix array (the smaller ones
+  also against the old version, with the same counts), 866 wrong inputs refused, and a 38 MB build
+  gives byte-identical index files with the old and the new version.
+- `profile` (time per group size) is no longer in the JSON. New: `anchors`, `tied_anchors`, `rounds`,
+  `anchor_s`, `rank_s`, `check_s`.
+
+**Fixed, `scripts/full/build_unit.sh`**
+- It asks for a node with its own disk (`--constraint=scratch-node`) and stops if `$TMPDIR` is on the
+  shared scratch.
+- It works from the node's disk: submitted from the run folder, `indexing.py` there hid the package.
+
+**Fixed, merge step 2.2 (`indexing.py`, 2026-12-29)**
+- A shard of more than ~233 GB of text on 192 cores failed with "Too many open files": every merge
+  thread opens every part (192 x 768 = 147,456 files, limit 131,072). It now uses as many threads as
+  the limit allows (168 there). Checked with a low limit: the old code fails the same way, the new
+  code gives byte-identical index files. Shards get that big although the plan says 180 GB, because
+  it splits a file by number of lines and later lines can be much longer (HPLT Greek: 114, 122, 240 GB).
+- A text or metadata file under ~7 MB crashed the merge on 192 cores ("failed to fill whole buffer"):
+  the last split point fell past the end of the first part. It now uses at most sqrt(part length)
+  threads. Found with one small language per shard; it always stopped the job, so no finished shard is
+  affected. Checked: the failing file with 111 and 16 threads is byte-identical, and four sizes from
+  1.2 to 50 kB have the exact suffix order, where the old code fails.
+
+**Added, one language per shard (`plan_shards.py --by_folder`, 2026-12-29)**
+- `"by_folder": true` in a line of `units.json` makes the job give every folder (= language, in most
+  datasets) shards of its own, so a count per language is exact. Without it the plan is unchanged.
+- Used for the 7 units with several languages that had not started: HPLT noisy, part of
+  `nemotron-cc-opus-1.1` and the rest of `finepdfs-1.0.0`. 24 units built or running before that
+  still have shards with several languages (HPLT clean 7, FinePDFs 8, FinePDFs-edu 5, tower 4).
+- The three of those with Dutch were rebuilt (3.9 node-hours): 13 shards, `*-bylang.K`, with exactly
+  as many documents as the three mixed ones they replaced. 21 units with mixed shards are left.
+- Checked: the smallest language (6 MB compressed) builds as its own shard, 201 of 201 passages traced.
+
+**Fixed, jobs held with "user env retrieval failed" (`submit_full.sh`, 2026-12-29)**
+- By default `sbatch` here makes Slurm log in on the node to load the environment. On nodes that had
+  just rebooted that took too long, and the job was held until an admin released it. The script now
+  submits with `--export=ALL` from a small, clean environment; the restarted jobs ran that way.
+
+### Full index build of the flag mix, done (2026-12-30)
+
+| | |
+|---|---|
+| input | 452 files, 20.4 TB `.jsonl.zst`, 54.1 TB of text, 11.3 billion documents, 25 datasets |
+| index | 425 shards, 17.87 TB (16.25 TiB), 33% of the text |
+| cost | 835 `fat_genoa` node-hours, ~240,000 SBU, with the trial, failed and repeated jobs included |
+| time | 28 December 19:44 to 30 December 05:36, 32 to 40 nodes at once |
+
+- Checked on LUMI-O: all 253 units have their done marker; every line of the 452 files is in exactly
+  one shard; every shard has its five files, a recorded suffix-array repair and one dataset only.
+- Every shard found all its test passages. A few could not be traced to their document because the
+  passage occurs more than 200 times, which is as far as the check looks.
+- 249 of the 253 units were done after 28 hours; the last four took 6 more, mostly in the old
+  suffix-array repair (14.5 hours for FineMath, with 558 million rows in one group). The new version
+  came near the end and repaired 12 of the shards.
+- A next build should group by dataset only, not by language: more shards make a search over
+  everything slower.
+
 ### Not changed yet
 - `--cpus` stays 64 on exclusive 192-core genoa nodes; try 192 on a later
   run.

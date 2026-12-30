@@ -88,3 +88,6 @@ Thumbs.db
 
 # Job logs and benchmark results (Slurm --output=logs/...)
 logs/
+
+# Full index builds (scripts/full)
+runs/
