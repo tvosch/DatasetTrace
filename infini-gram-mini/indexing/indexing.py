@@ -95,7 +95,13 @@ class RecordSpec:
 
     def filter_meta(self, record: dict) -> dict:
         if self.meta_keys is not None:
-            return {k: record[k] for k in self.meta_keys if k in record}
+            kept = {k: record[k] for k in self.meta_keys if k in record}
+            for key in self.meta_keys:  # "metadata.url": url inside metadata
+                outer, _, inner = key.partition(".")
+                nested = record.get(outer) if inner else None
+                if isinstance(nested, dict) and inner in nested:
+                    kept.setdefault(inner, nested[inner])
+            return kept
         if self.drop_meta_keys:
             return {k: v for k, v in record.items() if k not in self.drop_meta_keys}
         return record
@@ -620,6 +626,27 @@ def _sa_bwt_rust(
     shutil.rmtree(bwt_dir, ignore_errors=True)
     bwt_dir.mkdir()
 
+    # Every merge thread opens every part, so a large shard on many cores can pass
+    # the open-file limit (192 threads x 768 parts > 131,072). Then use fewer
+    # threads: the result is the same.
+    n_parts = len(list(parts_dir.iterdir()))
+    max_files = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    merge_threads = max(1, min(cpus, (max_files - n_parts - 256) // (n_parts + 2)))
+    # It splits the first part at one point per thread, rounded up: with more than
+    # sqrt(length) threads the last point can be past the end, and merge crashes.
+    # Below 10 bytes per thread it starts fewer threads than concat expects.
+    first = ds_size if total_jobs == 1 else min(chunk + _SA_MIN_CHUNK, ds_size)
+    merge_threads = max(1, min(merge_threads, math.isqrt(first), (first - 1024) // 10))
+    if merge_threads < cpus:
+        log.info(
+            "  2.2 merge: %d threads instead of %d, for %d parts of %d bytes and at most %d open files",
+            merge_threads,
+            cpus,
+            n_parts,
+            first,
+            max_files,
+        )
+
     log.info("  2.2 merge ...")
     t_step = time.time()
     merge_out = _run(
@@ -635,7 +662,7 @@ def _sa_bwt_rust(
             "--bwt-dir",
             str(bwt_dir),
             "--num-threads",
-            str(cpus),
+            str(merge_threads),
             "--hacksize",
             str(_SA_MIN_CHUNK),
             "--ratio",
@@ -652,7 +679,7 @@ def _sa_bwt_rust(
             "  2.2 merge: %d of %d thread(s) saw suffixes sharing more than %d "
             "bytes; step 2.4 re-sorts them.",
             long_matches,
-            cpus,
+            merge_threads,
             _SA_MIN_CHUNK,
         )
     # One SA entry and one BWT byte per text byte; anything else means lost
@@ -681,7 +708,7 @@ def _sa_bwt_rust(
             "--bwt-file",
             str(bwt_path),
             "--num-threads",
-            str(cpus),
+            str(merge_threads),
             "--ratio",
             str(ratio),
         ],
@@ -804,12 +831,21 @@ def count_shards(files: list[tuple[str, int]], num_shards: int) -> int:
 
 
 def make_plan(
-    files: list[tuple[str, int]], num_shards: int, common_dir: str, workers: int
+    files: list[tuple[str, int]],
+    num_shards: int,
+    common_dir: str,
+    workers: int,
+    line_counts: dict[str, int] | None = None,
 ) -> dict:
-    """Build the shard plan, counting lines (in parallel) only for files that are split."""
+    """Build the shard plan, counting lines (in parallel) only for files that are split.
+
+    line_counts: lines per path if they are known already; nothing is read then.
+    """
     target, pieces, packed = _pack(files, num_shards)
-    to_count = [files[i][0] for i, n in enumerate(pieces) if n > 1]
-    line_counts: dict[str, int] = {}
+    line_counts = dict(line_counts or {})
+    to_count = [
+        files[i][0] for i, n in enumerate(pieces) if n > 1 and files[i][0] not in line_counts
+    ]
     if to_count:
         n_workers = max(1, min(workers, len(to_count)))
         log.info(
@@ -1134,7 +1170,8 @@ def main() -> None:
         "--meta_keys",
         nargs="+",
         default=None,
-        help="Keep only these metadata fields (default: keep all non-text fields).",
+        help="Keep only these metadata fields (default: keep all non-text fields). "
+        "metadata.url keeps the field url inside metadata, as url.",
     )
     meta.add_argument(
         "--drop_meta_keys",
