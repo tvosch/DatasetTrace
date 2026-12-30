@@ -1091,3 +1091,25 @@ Shards are now up to 180 GB of text (was 140), so a big DCLM file is one shard a
   batch (array-job) querying instead of one interactive server.
 - The Apptainer image still lacks `flask`/`gradio` (the Docker image has them),
   so the API server and UI do not run from the `.sif`.
+
+### Smaller index without a rebuild (2026-12-30)
+
+**Added** `scripts/full/thin_samples.cpp` and `scripts/full/thin_shards.sh`: copy finished shards with
+SA/ISA sampling 256/256 instead of 64/128 (see `scripts/full/README.md`).
+- Test on `hplt-4.0-046.0` (Swedish, 114 GB of text), on the Research Cloud VM: 39.0 -> 30.1 GB (-23%) in
+  1 minute. 120 searches gave the same counts and the same 565 passages as the original.
+- First-time latency, one user, median of 24 queries, original / thinned (range of two runs each):
+
+| | count | 10 passages |
+|---|---|---|
+| two words | 23-24 / 21-22 ms | 948-957 / 1536-1708 ms |
+| 16 bytes | 14-16 / 14-15 ms | 494-562 / 840-904 ms |
+| 64 bytes | 32-35 / 30-31 ms | 164-184 / 238-244 ms |
+
+- `flag-mix-v1` (17.87 TB) would become about 13.8 TB. Not run yet.
+- The job was tested with small shards and a stand-in for `sbatch`, not on Snellius: resubmitting goes on
+  with what is left; a cut-off file, another sampling and a converter with a bug are all refused.
+
+**Measured: searching directly on LUMI-O** (this engine, `rclone mount` on the Research Cloud VM): a new count
+takes 13 s on 1 small shard and 25-34 s on 4 shards (0.1 s from local disk), 10 passages 577 s (2 s), and a
+count over all 425 shards did not finish in 7 minutes. Counts were correct. Not usable for serving.

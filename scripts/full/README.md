@@ -93,6 +93,28 @@ rclone lsf lumi-465002530-private:oellm-index-thomas/flag-v1/done | wc -l
 - `rclone check` after the copy; `manifest.json` is copied last, so a shard with a manifest is
   complete.
 
+## Smaller copy: fewer samples
+
+`thin_shards.sh` copies a finished index to a new folder with SA/ISA sampling 256/256 instead of
+64/128. That needs no rebuild: the extra samples are left out and the rest is copied byte for byte.
+`flag-mix-v1` goes from 17.9 TB to about 13.8 TB (estimate from one shard).
+
+```bash
+DRY=1 bash scripts/full/thin_shards.sh                 # plan, no jobs
+ONLY='^finewiki' bash scripts/full/thin_shards.sh      # small trial
+bash scripts/full/thin_shards.sh                       # everything left; again = continue
+STATUS=1 bash scripts/full/thin_shards.sh              # how far it is
+```
+
+- Reads `flag-mix-v1` and writes `flag-mix-v1-256` on LUMI-O (`SRC`, `DEST`); room for both is needed.
+  Deletes nothing there.
+- 8 jobs of 1/4 `genoa` node with a local disk (`TASKS`, `CPUS`), 3 shards at once each (`PAR`).
+- Every shard is compared with the original (each byte and each kept sample) before the upload, then
+  `rclone check`. `manifest.json` is copied last and records `thinned_from`.
+- Uses the login node's `g++` (`CXX` for another one), not the container.
+- **The engine must match.** Compile `cpp_engine.cpp` with `-DFM_SA_DENS=256 -DFM_ISA_DENS=256` to serve
+  the copy. An engine with the other setting refuses to load it, so one server cannot mix both kinds.
+
 ## On the VM
 
 ```bash
